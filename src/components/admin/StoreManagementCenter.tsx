@@ -157,6 +157,7 @@ export function StoreManagementCenter() {
   const {
     workspace,
     busy,
+    hasEntitlement,
     createStoreItem,
     updateStoreItem,
     setBenefitOwnerApproval,
@@ -169,6 +170,7 @@ export function StoreManagementCenter() {
   } = useFocusApp();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const canCustomizeCatalog = hasEntitlement('customized_rewards_catalog');
   const isBusinessOwner =
     workspace?.currentUser.role === 'work:owner' ||
     workspace?.currentUser.role === 'school:admin';
@@ -646,14 +648,27 @@ export function StoreManagementCenter() {
           </button>
           <button
             type="button"
+            disabled={!canCustomizeCatalog}
             onClick={() => openCreateModal()}
-            className="btn-gold-luxury inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-xs"
+            className="btn-gold-luxury inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-xs disabled:opacity-50"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>{mgr.openAddBtn}</span>
           </button>
         </div>
       </div>
+
+      {!canCustomizeCatalog && (
+        <div className="luxury-card-gold flex items-center justify-between gap-3 rounded-2xl px-5 py-3.5 text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+          <span>
+            {locale === 'he'
+              ? 'חבילת Starter כוללת את הקטלוג התקני לצפייה ומימוש בלבד. שדרגו ל-Growth או Enterprise ליצירה, עריכה והתאמה אישית של הטבות וקטגוריות.'
+              : locale === 'ka'
+              ? 'Starter გეგმა მოიცავს სტანდარტულ კატალოგს. პერსონალური ჯილდოებისა და კატეგორიების შესაქმნელად განაახლეთ Growth ან Enterprise გეგმაზე.'
+              : 'Starter includes the standard rewards catalog. Upgrade to FOCUS Growth or Enterprise to create, edit, replace, or customize rewards and benefit categories.'}
+          </span>
+        </div>
+      )}
 
       {/* Collapsible Corporate Benefit Categories Manager */}
       {categoryPanelOpen && (
@@ -718,13 +733,13 @@ export function StoreManagementCenter() {
                 <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-[#E2DED5] pt-2 dark:border-white/[0.06]">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canCustomizeCatalog}
                     onClick={() => void updateRewardCategory(cat.id, { active: !cat.active })}
-                    className="rounded-lg border border-[#E2DED5] px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#F5C518] dark:border-white/[0.1] dark:text-[#A3A3A3]"
+                    className="rounded-lg border border-[#E2DED5] px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#F5C518] disabled:opacity-45 dark:border-white/[0.1] dark:text-[#A3A3A3]"
                   >
                     {cat.active ? ext.admin.hideBtn : ext.admin.showBtn}
                   </button>
-                  {!cat.isDefault && (
+                  {!cat.isDefault && canCustomizeCatalog && (
                     <button
                       type="button"
                       disabled={busy}
@@ -740,6 +755,7 @@ export function StoreManagementCenter() {
             })}
           </div>
 
+          {canCustomizeCatalog && (
           <form
             onSubmit={handleCreateCategory}
             className="mt-4 grid grid-cols-1 gap-2.5 border-t border-[#E2DED5] pt-4 dark:border-white/[0.08] sm:grid-cols-12"
@@ -798,6 +814,7 @@ export function StoreManagementCenter() {
               {locale === 'he' ? 'הוספת קטגוריה' : locale === 'ka' ? 'დამატება' : 'Add Category'}
             </button>
           </form>
+          )}
         </section>
       )}
 
@@ -974,7 +991,7 @@ export function StoreManagementCenter() {
             )}
           </div>
 
-          {selectedIds.length > 0 && (
+          {selectedIds.length > 0 && canCustomizeCatalog && (
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-xs font-bold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
                 {selectedIds.length} {mgr.selectedCountLabel}
@@ -1214,35 +1231,35 @@ export function StoreManagementCenter() {
                   )}
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canCustomizeCatalog}
                     onClick={() => void updateStoreItem(item.id, { stock: item.stock + 5 })}
-                    className="rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
+                    className="rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] disabled:opacity-45 dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
                   >
                     {ext.admin.addFiveStockBtn}
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canCustomizeCatalog}
                     onClick={() => openEditModal(item)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] disabled:opacity-45 dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
                   >
                     <Pencil className="h-3 w-3" aria-hidden="true" />
                     <span>{ext.admin.editBtn}</span>
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canCustomizeCatalog}
                     onClick={() => openReplaceModal(item)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#A88932]/40 bg-[#D4AF37]/10 px-2.5 py-1 text-xs font-semibold text-[#8B6D1B] hover:bg-[#D4AF37]/20 dark:border-[#F5C518]/30 dark:bg-[#F5C518]/10 dark:text-[#FFE26A] dark:hover:bg-[#F5C518]/20"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#A88932]/40 bg-[#D4AF37]/10 px-2.5 py-1 text-xs font-semibold text-[#8B6D1B] hover:bg-[#D4AF37]/20 disabled:opacity-45 dark:border-[#F5C518]/30 dark:bg-[#F5C518]/10 dark:text-[#FFE26A] dark:hover:bg-[#F5C518]/20"
                   >
                     <ArrowLeftRight className="h-3 w-3" aria-hidden="true" />
                     <span>{ext.admin.replaceBtn}</span>
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canCustomizeCatalog}
                     onClick={() => openCreateModal(item)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] disabled:opacity-45 dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
                     title={ext.admin.duplicateBtn}
                   >
                     <Copy className="h-3 w-3" aria-hidden="true" />
@@ -1251,9 +1268,9 @@ export function StoreManagementCenter() {
                   {!item.archived && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || !canCustomizeCatalog}
                       onClick={() => void updateStoreItem(item.id, { active: !item.active })}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors disabled:opacity-45 ${
                         item.active
                           ? 'bg-slate-800 text-white hover:bg-slate-700 dark:border dark:border-white/[0.12] dark:bg-white/[0.06] dark:text-[#FFFFFF] dark:hover:bg-white/[0.1]'
                           : 'btn-gold-luxury'
@@ -1274,9 +1291,9 @@ export function StoreManagementCenter() {
                   )}
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canCustomizeCatalog}
                     onClick={() => void updateStoreItem(item.id, { archived: !item.archived })}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2DED5] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-[#F7F6F2] disabled:opacity-45 dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
                   >
                     {item.archived ? (
                       <>
@@ -1290,7 +1307,7 @@ export function StoreManagementCenter() {
                       </>
                     )}
                   </button>
-                  {confirmingDelete ? (
+                  {confirmingDelete && canCustomizeCatalog ? (
                     <div className="inline-flex items-center gap-1">
                       <button
                         type="button"
@@ -1314,9 +1331,9 @@ export function StoreManagementCenter() {
                   ) : (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || !canCustomizeCatalog}
                       onClick={() => setConfirmDeleteId(item.id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-45 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
                     >
                       <Trash2 className="h-3 w-3" aria-hidden="true" />
                       <span>{ext.admin.deleteBtn}</span>

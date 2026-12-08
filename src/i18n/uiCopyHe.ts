@@ -375,7 +375,7 @@ export const UI_COPY_HE: UiExperienceCopy = {
     workTab: 'ארגונים ורשתות',
     monthlyLabel: 'חיוב חודשי',
     annualLabel: 'חיוב שנתי',
-    annualSavingsLabel: 'חיסכון בחיוב שנתי (-15%)',
+    annualSavingsLabel: 'חיסכון בחיוב שנתי (-10%)',
     activeUsersSliderLabel: 'אומדן עובדים פעילים בחודש',
     baseFeeLabel: 'מנוי בסיס לחברה',
     perActiveUserLabel: 'עלות מושבים פעילים',

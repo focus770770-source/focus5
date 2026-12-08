@@ -25,6 +25,7 @@ export interface VerifiedWebhookEvent {
   readonly planTier?: SubscriptionPlanTier;
   readonly additionalSeats?: number;
   readonly seatPurchaseId?: string;
+  readonly pendingUpgradeId?: string;
   readonly invoiceNumber?: string;
   readonly receiptUrl?: string;
   readonly failureReason?: string;
@@ -341,12 +342,21 @@ export function normalizeVerifiedWebhookEvent(
   const rawExtraSeats = Number(metadata.additionalSeats ?? dataObj.additionalSeats ?? 0);
   const additionalSeats =
     Number.isFinite(rawExtraSeats) && rawExtraSeats > 0 ? Math.round(rawExtraSeats) : undefined;
+  const rawSeatId =
+    metadata.seatPurchaseId ??
+    metadata.seat_purchase_id ??
+    dataObj.seatPurchaseId ??
+    dataObj.seat_purchase_id;
   const seatPurchaseId =
-    typeof metadata.seatPurchaseId === 'string' && metadata.seatPurchaseId.trim()
-      ? metadata.seatPurchaseId.trim()
-      : typeof dataObj.seatPurchaseId === 'string' && dataObj.seatPurchaseId.trim()
-      ? dataObj.seatPurchaseId.trim()
-      : undefined;
+    typeof rawSeatId === 'string' && rawSeatId.trim() ? rawSeatId.trim() : undefined;
+
+  const rawUpgradeId =
+    metadata.pendingUpgradeId ??
+    metadata.pending_upgrade_id ??
+    dataObj.pendingUpgradeId ??
+    dataObj.pending_upgrade_id;
+  const pendingUpgradeId =
+    typeof rawUpgradeId === 'string' && rawUpgradeId.trim() ? rawUpgradeId.trim() : undefined;
 
   return {
     provider,
@@ -370,6 +380,7 @@ export function normalizeVerifiedWebhookEvent(
     planTier,
     additionalSeats,
     seatPurchaseId,
+    pendingUpgradeId,
     invoiceNumber:
       typeof dataObj.number === 'string'
         ? dataObj.number

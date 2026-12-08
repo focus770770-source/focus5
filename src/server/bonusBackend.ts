@@ -439,6 +439,22 @@ export class BonusBackendService {
     if (org.accessBlocked) {
       throw new ApiHttpError(403, 'ORG_ACCESS_BLOCKED', 'Organization access is currently suspended.');
     }
+    if (org.domain === 'work') {
+      const sub = (state.subscriptions ?? []).find((s) => s.organizationId === org.id);
+      if (
+        sub &&
+        (sub.status === 'suspended' ||
+          sub.status === 'cancelled' ||
+          sub.status === 'expired' ||
+          sub.accessBlocked)
+      ) {
+        throw new ApiHttpError(
+          403,
+          'SUBSCRIPTION_LOCKED',
+          `Your organization subscription is ${sub.status}; Bonus Management is locked until billing is restored.`
+        );
+      }
+    }
     const perms = resolveUserEffectivePermissions(actor);
     const scope = getAuthorizedStructureIds(state, actor, org.id);
     return {
@@ -473,18 +489,15 @@ export class BonusBackendService {
     message?: string
   ): void {
     const snap = evaluateOrganizationEntitlements(draft, org);
-    const feat = snap.features[featureKey];
-    if (!feat || !feat.enabled) {
+    if (!snap.featureMap[featureKey]) {
       recordEntitlementViolationInDb(draft, {
-        organizationId: org.id,
-        organizationName: org.name,
+        org,
         affectedFeature: featureKey,
         expectedEntitlement: `${featureKey} enabled (plan=${snap.effectiveOfficialPlan}, status=${snap.subscriptionStatus})`,
         actualAttemptOrDiscrepancy: `Blocked bonus feature ${featureKey} for plan ${snap.effectiveOfficialPlan} (${snap.subscriptionStatus})`,
         severity: snap.subscriptionStatus === 'expired' ? 'expired' : 'violation',
         detectionSource,
-        actorUserId: actor.id,
-        actorRole: actor.role,
+        actor,
       });
       const isLocked =
         snap.subscriptionStatus === 'expired' ||
@@ -496,8 +509,9 @@ export class BonusBackendService {
         403,
         isLocked ? 'SUBSCRIPTION_LOCKED' : 'FEATURE_NOT_INCLUDED',
         message ??
-          feat?.reason ??
-          `This Bonus Management capability requires a higher plan tier than ${snap.planName}.`
+          (isLocked
+            ? `Your organization subscription is ${snap.subscriptionStatus}; this feature is locked until billing is restored.`
+            : `This Bonus Management capability requires a higher plan tier than ${snap.planName}.`)
       );
     }
   }
@@ -1336,6 +1350,8 @@ export class BonusBackendService {
       entry.focusCoinsTotal += d.focusCoinsAmount;
     }
 
+    const entSnap = evaluateOrganizationEntitlements(state, org);
+
     return {
       organizationId: org.id,
       currency: activeBudget?.budget.currency ?? org.currency,
@@ -1373,7 +1389,7 @@ export class BonusBackendService {
       recommendations,
       approvals,
       distributions,
-      auditEvents,
+      auditEvents: org.domain === 'work' && !entSnap.featureMap.enterprise_audit_logs ? [] : auditEvents,
       authorizedStructureIds,
       isTeamScoped,
       effectivePermissions: Array.from(perms),
@@ -3794,7 +3810,7 @@ export class BonusBackendService {
 
   // ==================== REPORTS & ANALYTICS ====================
 
-  getReports(
+  async getReports(
     actorUserId: string,
     filters?: {
       startMonth?: string;
@@ -3802,10 +3818,10 @@ export class BonusBackendService {
       structureId?: string;
       rewardType?: BonusRewardType | 'all';
     }
-  ): BonusReportsPayload {
+  ): Promise<BonusReportsPayload> {
     const state = this.db.read();
     ensureBonusCollections(state);
-    const { org, perms, authorizedStructureIds, isTeamScoped } = this.resolveActorAndOrg(
+    const { actor, org, perms, authorizedStructureIds, isTeamScoped } = this.resolveActorAndOrg(
       state,
       actorUserId
     );
@@ -3814,6 +3830,25 @@ export class BonusBackendService {
       'bonus:view_reports',
       'You do not have permission to view Bonus Management reports.'
     );
+    if (org.domain === 'work') {
+      const snap = evaluateOrganizationEntitlements(state, org);
+      if (!snap.featureMap.full_analytics_center) {
+        await this.db.transact((draft) => {
+          const dOrg = draft.organizations.find((o) => o.id === org.id);
+          const dActor = draft.users.find((u) => u.id === actor.id);
+          if (dOrg && dActor) {
+            this.assertBonusFeature(
+              draft,
+              dOrg,
+              dActor,
+              'full_analytics_center',
+              'api_guard',
+              'Bonus forecast and detailed reports require FOCUS Growth or FOCUS Enterprise.'
+            );
+          }
+        });
+      }
+    }
 
     const startMonth = filters?.startMonth?.trim() || undefined;
     const endMonth = filters?.endMonth?.trim() || undefined;
@@ -4057,7 +4092,7 @@ export class BonusBackendService {
     };
   }
 
-  exportReports(
+  async exportReports(
     actorUserId: string,
     params: {
       format?: 'csv' | 'json';
@@ -4066,9 +4101,14 @@ export class BonusBackendService {
       structureId?: string;
       rewardType?: BonusRewardType | 'all';
     }
-  ): { filename: string; contentType: string; content: string } {
-    this.db.transact((draft) => {
-      const { actor, org } = this.resolveActorAndOrg(draft, actorUserId);
+  ): Promise<{ filename: string; contentType: string; content: string }> {
+    await this.db.transact((draft) => {
+      const { actor, org, perms } = this.resolveActorAndOrg(draft, actorUserId);
+      this.assertPermission(
+        perms,
+        'bonus:view_reports',
+        'You do not have permission to export Bonus Management reports.'
+      );
       this.assertBonusFeature(
         draft,
         org,
@@ -4078,7 +4118,7 @@ export class BonusBackendService {
         'CSV and JSON bonus report exports require FOCUS Growth or FOCUS Enterprise.'
       );
     });
-    const report = this.getReports(actorUserId, params);
+    const report = await this.getReports(actorUserId, params);
     const format = params.format === 'json' ? 'json' : 'csv';
     if (format === 'json') {
       return {

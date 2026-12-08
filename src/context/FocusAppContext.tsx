@@ -8,15 +8,22 @@ import React, {
 } from 'react';
 import {
   DEFAULT_BUSINESS_ADMIN_PERMISSIONS,
+  type AdditionalSeatPurchaseRecord,
   type AdminPermissionKey,
   type AdvancedAnalyticsPayload,
   type AgeGroupTier,
   type AnalyticsFilterParams,
   type AppRole,
+  type ApprovalWorkflowConfigRecord,
+  type AuditLogRecord,
   type BenefitFundingType,
   type BenefitsAnalyticsSummary,
   type BusinessOnboardingInviteSummary,
   type BusinessSubscriptionBundle,
+  type DepartmentBudgetAllocationRecord,
+  type EnterpriseSlaConfigRecord,
+  type EntitlementFeatureKey,
+  type FeatureEntitlementAuditBundle,
   type FocusInterruptionReason,
   type FocusInterruptionRecord,
   type FocusSessionMode,
@@ -26,6 +33,7 @@ import {
   type GranularPermissionKey,
   type ManagerDelegationFlags,
   type OrgAccessCodeSummary,
+  type OrganizationEntitlementSnapshot,
   type OrganizationFeaturesConfig,
   type OrganizationInterruptionPolicy,
   type OrganizationRecord,
@@ -46,6 +54,7 @@ import {
   type TaskPriority,
   type TaskScope,
   type TaskStatus,
+  type TemporaryEntitlementGrantRecord,
   type TimetableOverrideRecord,
   type TimetableSlotRecord,
   type UserPreferencesRecord,
@@ -86,7 +95,10 @@ export interface BusinessPlanCatalogItem {
   readonly tier: SubscriptionPlanTier;
   readonly name: string;
   readonly monthlyPriceUsd: number;
+  readonly annualPriceUsd: number;
   readonly includedSeats: number;
+  readonly maxTeams: number | null;
+  readonly allowsAdditionalSeats: boolean;
   readonly extraSeatUsd: number;
   readonly features: readonly string[];
 }
@@ -94,41 +106,53 @@ export interface BusinessPlanCatalogItem {
 export const BUSINESS_PLAN_CATALOG: readonly BusinessPlanCatalogItem[] = [
   {
     tier: 'starter',
-    name: 'FOCUS Rewards Starter',
+    name: 'FOCUS Starter',
     monthlyPriceUsd: 199,
+    annualPriceUsd: 2149,
     includedSeats: 25,
-    extraSeatUsd: 8,
+    maxTeams: 5,
+    allowsAdditionalSeats: false,
+    extraSeatUsd: 0,
     features: [
-      'Up to 25 employees included',
-      'Focus timer & interruption policies',
-      'Corporate rewards catalog & vouchers',
-      'Weekly team participation analytics',
+      'Up to 25 employee seats',
+      'Up to 5 teams',
+      'Focus timer, streaks & verified FocusCoins',
+      'Standard FocusCoins rewards catalog',
+      'Basic reporting dashboard',
     ],
   },
   {
     tier: 'growth',
-    name: 'FOCUS Rewards Growth',
+    name: 'FOCUS Growth',
     monthlyPriceUsd: 449,
+    annualPriceUsd: 4849,
     includedSeats: 100,
-    extraSeatUsd: 6,
+    maxTeams: null,
+    allowsAdditionalSeats: false,
+    extraSeatUsd: 0,
     features: [
-      'Up to 100 employees included',
-      'Multi-department & team hierarchy',
-      'Corporate reward budgets & fulfillment queue',
-      'Full analytics exports & strict employee privacy',
+      'Up to 100 employee seats',
+      'Unlimited teams & departments',
+      'Customized company rewards catalog',
+      'Monthly FocusCoin budgets & caps',
+      'Full analytics center & CSV/JSON exports',
     ],
   },
   {
     tier: 'enterprise',
-    name: 'FOCUS Rewards Enterprise',
+    name: 'FOCUS Enterprise',
     monthlyPriceUsd: 899,
+    annualPriceUsd: 9709,
     includedSeats: 350,
+    maxTeams: null,
+    allowsAdditionalSeats: true,
     extraSeatUsd: 4,
     features: [
-      'Up to 350+ seats with volume tiering',
-      'Dedicated multi-branch permissions & role access',
-      'Custom focus point policies & audit trails',
-      'Priority onboarding & executive reporting',
+      '350 included seats (+$4/mo per extra seat)',
+      'Multi-branch hierarchy & unlimited departments',
+      'Departmental budgets & reward approval queues',
+      'Enterprise analytics & full audit log trail',
+      'Custom SLA & dedicated account support',
     ],
   },
 ];
@@ -181,6 +205,8 @@ interface FocusAppContextValue {
   readonly businessOnboardingInvites: BusinessOnboardingInviteSummary[];
   readonly platformControlOverview: PlatformControlOverviewPayload | null;
   readonly stepUpVerifiedUntil: string | null;
+  readonly effectivePlanCatalog: readonly BusinessPlanCatalogItem[];
+  readonly hasEntitlement: (featureKey: EntitlementFeatureKey) => boolean;
   readonly hasAdminPermission: (perm: AdminPermissionKey) => boolean;
   readonly hasGranularPermission: (perm: GranularPermissionKey) => boolean;
   readonly selectedSuperAdminOrgId: string | undefined;
@@ -837,6 +863,75 @@ interface FocusAppContextValue {
     paymentMethod?: 'card' | 'wire_transfer' | 'invoice_net30';
     autoRenew?: boolean;
   }) => Promise<BusinessSubscriptionBundle | null>;
+  readonly purchaseAdditionalSeats: (payload: {
+    additionalSeats: number;
+    reason?: string;
+    paymentConfirmed?: boolean;
+  }) => Promise<{
+    purchase: AdditionalSeatPurchaseRecord;
+    subscription: BusinessSubscriptionBundle;
+  } | null>;
+  readonly cancelScheduledPlanChange: () => Promise<BusinessSubscriptionBundle | null>;
+  readonly fetchAdminAuditLogs: (filters?: {
+    limit?: number;
+    offset?: number;
+  }) => Promise<{ organizationId: string; totalCount: number; auditLogs: AuditLogRecord[] } | null>;
+  readonly fetchEnterpriseGovernance: () => Promise<{
+    organizationId: string;
+    entitlements: OrganizationEntitlementSnapshot;
+    slaConfig: EnterpriseSlaConfigRecord | null;
+    departmentBudgets: DepartmentBudgetAllocationRecord[];
+    approvalWorkflow: ApprovalWorkflowConfigRecord | null;
+  } | null>;
+  readonly upsertEnterpriseSla: (payload: {
+    responseTargetHours: number;
+    uptimeCommitmentPct: number;
+    dedicatedSupportChannel: string;
+    escalationEmail: string;
+    escalationNotes?: string;
+  }) => Promise<{
+    slaConfig: EnterpriseSlaConfigRecord;
+    entitlements: OrganizationEntitlementSnapshot;
+  } | null>;
+  readonly upsertDepartmentBudget: (payload: {
+    structureId: string;
+    monthlyCoinBudget: number;
+    monthlyCashBudgetUsd?: number;
+    alertThresholdPct?: number;
+  }) => Promise<{
+    departmentBudget: DepartmentBudgetAllocationRecord;
+    departmentBudgets: DepartmentBudgetAllocationRecord[];
+    entitlements: OrganizationEntitlementSnapshot;
+  } | null>;
+  readonly upsertApprovalWorkflow: (payload: {
+    enabled: boolean;
+    autoApproveBelowCoins?: number;
+    requireManagerApproval?: boolean;
+    requireOwnerApprovalAboveCoins?: number;
+    approverRoles?: AppRole[];
+  }) => Promise<{
+    approvalWorkflow: ApprovalWorkflowConfigRecord;
+    entitlements: OrganizationEntitlementSnapshot;
+  } | null>;
+  readonly fetchPlatformEntitlementAudit: () => Promise<FeatureEntitlementAuditBundle | null>;
+  readonly grantTemporaryEntitlement: (payload: {
+    organizationId: string;
+    featureKey?: EntitlementFeatureKey;
+    extraSeats?: number;
+    expiresAt: string;
+    reason: string;
+    stepUpPassword?: string;
+  }) => Promise<{
+    grant: TemporaryEntitlementGrantRecord;
+    audit: FeatureEntitlementAuditBundle;
+  } | null>;
+  readonly revokeTemporaryEntitlement: (
+    grantId: string,
+    payload: { reason: string; stepUpPassword?: string }
+  ) => Promise<{
+    grant: TemporaryEntitlementGrantRecord;
+    audit: FeatureEntitlementAuditBundle;
+  } | null>;
   readonly lastGpsDisconnectCode: string | null;
   readonly dismissGpsDisconnectCode: () => void;
   readonly upsertSchoolTimetable: (payload: {
@@ -2969,6 +3064,167 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     [authToken, runAction, selectedSuperAdminOrgId]
   );
 
+  const purchaseAdditionalSeats = useCallback(
+    async (payload: {
+      additionalSeats: number;
+      reason?: string;
+      paymentConfirmed?: boolean;
+    }) => {
+      if (!authToken) return null;
+      const res = await runAction(() =>
+        focusApi.purchaseAdditionalSeats(authToken, {
+          ...payload,
+          targetOrgId: selectedSuperAdminOrgId,
+        })
+      );
+      if (!res) return null;
+      try {
+        const nextWs = await focusApi.getWorkspace(authToken, selectedSuperAdminOrgId);
+        setWorkspace(nextWs);
+      } catch {
+        // Ignore background workspace sync error
+      }
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return res;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const cancelScheduledPlanChange = useCallback(async () => {
+    if (!authToken) return null;
+    const res = await runAction(() =>
+      focusApi.cancelScheduledPlanChange(authToken, selectedSuperAdminOrgId)
+    );
+    if (!res) return null;
+    try {
+      const nextWs = await focusApi.getWorkspace(authToken, selectedSuperAdminOrgId);
+      setWorkspace(nextWs);
+    } catch {
+      // Ignore background workspace sync error
+    }
+    setNoticeDescriptor({ key: 'updatedOrg' });
+    return res;
+  }, [authToken, runAction, selectedSuperAdminOrgId]);
+
+  const fetchAdminAuditLogs = useCallback(
+    async (filters: { limit?: number; offset?: number } = {}) => {
+      if (!authToken) return null;
+      return runAction(() =>
+        focusApi.getAdminAuditLogs(authToken, {
+          ...filters,
+          targetOrgId: selectedSuperAdminOrgId,
+        })
+      );
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const fetchEnterpriseGovernance = useCallback(async () => {
+    if (!authToken) return null;
+    return runAction(() => focusApi.getEnterpriseGovernance(authToken, selectedSuperAdminOrgId));
+  }, [authToken, runAction, selectedSuperAdminOrgId]);
+
+  const upsertEnterpriseSla = useCallback(
+    async (payload: {
+      responseTargetHours: number;
+      uptimeCommitmentPct: number;
+      dedicatedSupportChannel: string;
+      escalationEmail: string;
+      escalationNotes?: string;
+    }) => {
+      if (!authToken) return null;
+      const res = await runAction(() =>
+        focusApi.upsertEnterpriseSla(authToken, {
+          ...payload,
+          targetOrgId: selectedSuperAdminOrgId,
+        })
+      );
+      if (!res) return null;
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return res;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const upsertDepartmentBudget = useCallback(
+    async (payload: {
+      structureId: string;
+      monthlyCoinBudget: number;
+      monthlyCashBudgetUsd?: number;
+      alertThresholdPct?: number;
+    }) => {
+      if (!authToken) return null;
+      const res = await runAction(() =>
+        focusApi.upsertDepartmentBudget(authToken, {
+          ...payload,
+          targetOrgId: selectedSuperAdminOrgId,
+        })
+      );
+      if (!res) return null;
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return res;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const upsertApprovalWorkflow = useCallback(
+    async (payload: {
+      enabled: boolean;
+      autoApproveBelowCoins?: number;
+      requireManagerApproval?: boolean;
+      requireOwnerApprovalAboveCoins?: number;
+      approverRoles?: AppRole[];
+    }) => {
+      if (!authToken) return null;
+      const res = await runAction(() =>
+        focusApi.upsertApprovalWorkflow(authToken, {
+          ...payload,
+          targetOrgId: selectedSuperAdminOrgId,
+        })
+      );
+      if (!res) return null;
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return res;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const fetchPlatformEntitlementAudit = useCallback(async () => {
+    if (!authToken) return null;
+    return runAction(() => focusApi.getPlatformEntitlementAudit(authToken));
+  }, [authToken, runAction]);
+
+  const grantTemporaryEntitlement = useCallback(
+    async (payload: {
+      organizationId: string;
+      featureKey?: EntitlementFeatureKey;
+      extraSeats?: number;
+      expiresAt: string;
+      reason: string;
+      stepUpPassword?: string;
+    }) => {
+      if (!authToken) return null;
+      const res = await runAction(() => focusApi.grantTemporaryEntitlement(authToken, payload));
+      if (!res) return null;
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return res;
+    },
+    [authToken, runAction]
+  );
+
+  const revokeTemporaryEntitlement = useCallback(
+    async (grantId: string, payload: { reason: string; stepUpPassword?: string }) => {
+      if (!authToken) return null;
+      const res = await runAction(() =>
+        focusApi.revokeTemporaryEntitlement(authToken, grantId, payload)
+      );
+      if (!res) return null;
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return res;
+    },
+    [authToken, runAction]
+  );
+
   const upsertSchoolTimetable = useCallback(
     async (payload: {
       timetableId?: string;
@@ -3305,6 +3561,54 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     }));
   }, [workspace?.personalAnalytics?.dailySeries, workspace?.currentUser.preferences.dailyGoalMinutes]);
 
+  const effectivePlanCatalog = useMemo<readonly BusinessPlanCatalogItem[]>(() => {
+    const bootPlans = publicBootstrap?.plans;
+    if (!bootPlans || bootPlans.length === 0) return BUSINESS_PLAN_CATALOG;
+    return BUSINESS_PLAN_CATALOG.map((base) => {
+      const serverPlan = bootPlans.find((p) => p.tier === base.tier);
+      if (!serverPlan) return base;
+      const annual =
+        typeof serverPlan.annualPriceUsd === 'number' && serverPlan.annualPriceUsd > 0
+          ? serverPlan.annualPriceUsd
+          : Math.round(serverPlan.monthlyPriceUsd * 12 * 0.9);
+      return {
+        tier: base.tier,
+        name: serverPlan.name || base.name,
+        monthlyPriceUsd: serverPlan.monthlyPriceUsd,
+        annualPriceUsd: annual,
+        includedSeats: serverPlan.includedSeats || base.includedSeats,
+        maxTeams: serverPlan.maxTeams !== undefined ? serverPlan.maxTeams : base.maxTeams,
+        allowsAdditionalSeats: serverPlan.allowsAdditionalSeats,
+        extraSeatUsd: serverPlan.allowsAdditionalSeats ? serverPlan.perExtraSeatUsd : 0,
+        features:
+          serverPlan.highlights && serverPlan.highlights.length > 0
+            ? serverPlan.highlights
+            : base.features,
+      };
+    });
+  }, [publicBootstrap?.plans]);
+
+  const hasEntitlement = useCallback(
+    (featureKey: EntitlementFeatureKey): boolean => {
+      if (!workspace) return false;
+      // School domain retains full institutional workspace capabilities outside commercial B2B tiers
+      if (workspace.organization.domain === 'school') return true;
+      const snap = workspace.entitlements;
+      if (!snap) return false;
+      if (
+        workspace.organization.accessBlocked ||
+        snap.subscriptionStatus === 'suspended' ||
+        snap.subscriptionStatus === 'cancelled' ||
+        snap.subscriptionStatus === 'expired' ||
+        snap.complianceStatus === 'EXPIRED'
+      ) {
+        return false;
+      }
+      return Boolean(snap.featureMap?.[featureKey]);
+    },
+    [workspace]
+  );
+
   const hasAdminPermission = useCallback(
     (perm: AdminPermissionKey) => {
       const user = workspace?.currentUser;
@@ -3368,6 +3672,8 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     businessOnboardingInvites: platformControlOverview?.businessOnboardingInvites ?? [],
     platformControlOverview,
     stepUpVerifiedUntil,
+    effectivePlanCatalog,
+    hasEntitlement,
     hasAdminPermission,
     hasGranularPermission,
     selectedSuperAdminOrgId,
@@ -3500,6 +3806,16 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     updateBusinessSubscription,
     performBusinessSubscriptionAction,
     renewBusinessSubscriptionSelfService,
+    purchaseAdditionalSeats,
+    cancelScheduledPlanChange,
+    fetchAdminAuditLogs,
+    fetchEnterpriseGovernance,
+    upsertEnterpriseSla,
+    upsertDepartmentBudget,
+    upsertApprovalWorkflow,
+    fetchPlatformEntitlementAudit,
+    grantTemporaryEntitlement,
+    revokeTemporaryEntitlement,
     lastGpsDisconnectCode,
     dismissGpsDisconnectCode,
     upsertSchoolTimetable,

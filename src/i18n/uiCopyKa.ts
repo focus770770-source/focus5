@@ -375,7 +375,7 @@ export const UI_COPY_KA: UiExperienceCopy = {
     workTab: 'მსხვილი ორგანიზაცია',
     monthlyLabel: 'ყოველთვიური',
     annualLabel: 'წლიური',
-    annualSavingsLabel: 'წლიური გეგმის დაზოგვა (-15%)',
+    annualSavingsLabel: 'წლიური გეგმის დაზოგვა (-10%)',
     activeUsersSliderLabel: 'სავარაუდო აქტიური თანამშრომლები თვეში',
     baseFeeLabel: 'კომპანიის საბაზისო გამოწერა',
     perActiveUserLabel: 'აქტიური ადგილების საფასური',

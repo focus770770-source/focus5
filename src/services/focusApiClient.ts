@@ -47,6 +47,7 @@ import type {
   RewardCategoryRecord,
   RewardProviderType,
   RewardStoreItemRecord,
+  ScheduledPlanChangeRecord,
   SchoolGeofenceConfig,
   SchoolMonitoringReportBundle,
   StructureUnitRecord,
@@ -207,6 +208,7 @@ export interface WorkspaceSubscriptionSummary {
   endDate?: string;
   trialEndsAt?: string;
   daysRemaining?: number;
+  scheduledPlanChange?: ScheduledPlanChangeRecord;
 }
 
 export interface WorkspacePayload {

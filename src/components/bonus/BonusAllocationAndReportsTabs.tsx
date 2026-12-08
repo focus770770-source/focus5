@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   Gift,
   Info,
+  Lock,
   Send,
   ShieldCheck,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ interface BonusAllocationTabProps {
   copy: BonusCopyDictionary;
   locale: Locale;
   canDistribute: boolean;
+  canExportCsvJson: boolean;
   onRefresh: () => Promise<void>;
   onError: (msg: string) => void;
   onNotice: (msg: string) => void;
@@ -38,6 +40,7 @@ export function BonusAllocationTab({
   copy,
   locale,
   canDistribute,
+  canExportCsvJson,
   onRefresh,
   onError,
   onNotice,
@@ -123,18 +126,18 @@ export function BonusAllocationTab({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={exporting}
+              disabled={exporting || !canExportCsvJson}
               onClick={() => handlePayrollExport('csv')}
-              className="btn-gold-luxury inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+              className="btn-gold-luxury inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-45"
             >
               <FileSpreadsheet className="h-4 w-4" />
               {copy.allocation.exportPayrollCsvBtn}
             </button>
             <button
               type="button"
-              disabled={exporting}
+              disabled={exporting || !canExportCsvJson}
               onClick={() => handlePayrollExport('json')}
-              className="inline-flex items-center gap-2 rounded-xl border border-[#E2DED5] bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:border-[#C5A028] dark:border-white/15 dark:bg-[#141414] dark:text-white"
+              className="inline-flex items-center gap-2 rounded-xl border border-[#E2DED5] bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:border-[#C5A028] disabled:opacity-45 dark:border-white/15 dark:bg-[#141414] dark:text-white"
             >
               <Download className="h-4 w-4" />
               {copy.allocation.exportPayrollJsonBtn}
@@ -336,6 +339,9 @@ interface BonusReportsTabProps {
   structures: StructureUnitRecord[];
   copy: BonusCopyDictionary;
   locale: Locale;
+  canViewFullReports: boolean;
+  canExportCsvJson: boolean;
+  canViewAuditLogs: boolean;
   onError: (msg: string) => void;
   onNotice: (msg: string) => void;
 }
@@ -345,6 +351,9 @@ export function BonusReportsTab({
   structures,
   copy,
   locale,
+  canViewFullReports,
+  canExportCsvJson,
+  canViewAuditLogs,
   onError,
   onNotice,
 }: BonusReportsTabProps) {
@@ -356,6 +365,7 @@ export function BonusReportsTab({
   const [loading, setLoading] = useState(false);
 
   const loadReports = useCallback(async () => {
+    if (!canViewFullReports) return;
     setLoading(true);
     try {
       const data = await bonusApi.getReports({
@@ -370,7 +380,7 @@ export function BonusReportsTab({
     } finally {
       setLoading(false);
     }
-  }, [startMonth, endMonth, structureId, rewardType, onError]);
+  }, [canViewFullReports, startMonth, endMonth, structureId, rewardType, onError]);
 
   useEffect(() => {
     void loadReports();
@@ -380,6 +390,7 @@ export function BonusReportsTab({
   const fmt = (n: number) => formatBonusMoney(n, currency, locale);
 
   const handleExport = async (format: 'csv' | 'json') => {
+    if (!canExportCsvJson) return;
     try {
       const res = await bonusApi.exportReports({
         format,
@@ -409,22 +420,37 @@ export function BonusReportsTab({
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
+            disabled={!canExportCsvJson}
             onClick={() => handleExport('csv')}
-            className="btn-gold-luxury inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
+            className="btn-gold-luxury inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-45"
           >
             <FileSpreadsheet className="h-4 w-4" />
             {copy.reports.exportCsvBtn}
           </button>
           <button
             type="button"
+            disabled={!canExportCsvJson}
             onClick={() => handleExport('json')}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#E2DED5] bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:border-[#C5A028] dark:border-white/15 dark:bg-[#141414] dark:text-white"
+            className="inline-flex items-center gap-2 rounded-xl border border-[#E2DED5] bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:border-[#C5A028] disabled:opacity-45 dark:border-white/15 dark:bg-[#141414] dark:text-white"
           >
             <Download className="h-4 w-4" />
             {copy.reports.exportJsonBtn}
           </button>
         </div>
       </div>
+
+      {!canViewFullReports && (
+        <div className="flex items-center gap-2.5 rounded-xl border border-[#F5C518]/35 bg-[#F5C518]/10 px-4 py-3 text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+          <Lock className="h-4 w-4 shrink-0" />
+          <span>
+            {locale === 'he'
+              ? 'דוחות תגמול מתקדמים וייצוא CSV/JSON זמינים החל מחבילת Growth.'
+              : locale === 'ka'
+              ? 'საბონუსე ანალიტიკის სრული ანგარიშები და CSV/JSON ექსპორტი ხელმისაწვდომია Growth გეგმიდან.'
+              : 'Full bonus forecasting reports and CSV/JSON exports require the Growth plan or higher.'}
+          </span>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="luxury-card grid grid-cols-1 gap-3 rounded-2xl p-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -634,10 +660,25 @@ export function BonusReportsTab({
 
           {/* Tamper-Evident Audit Log */}
           <section className="luxury-card rounded-2xl p-5">
-            <h3 className="font-display text-sm font-bold text-slate-950 dark:text-white">
-              {copy.reports.auditLogTitle} ({dashboard.auditEvents.length})
-            </h3>
-            {dashboard.auditEvents.length === 0 ? (
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-bold text-slate-950 dark:text-white">
+                {copy.reports.auditLogTitle} ({canViewAuditLogs ? dashboard.auditEvents.length : 0})
+              </h3>
+              {!canViewAuditLogs && (
+                <span className="rounded-lg border border-[#F5C518]/40 bg-[#F5C518]/10 px-2.5 py-0.5 text-[11px] font-bold text-[#8B6D1B] dark:text-[#FFE26A]">
+                  Enterprise
+                </span>
+              )}
+            </div>
+            {!canViewAuditLogs ? (
+              <p className="mt-3 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'יומן ביקורת בונוסים שמור למנויי Enterprise.'
+                  : locale === 'ka'
+                  ? 'ბონუსების აუდიტის ჟურნალი ხელმისაწვდომია Enterprise გეგმაში.'
+                  : 'Bonus audit event history is restricted to the Enterprise plan.'}
+              </p>
+            ) : dashboard.auditEvents.length === 0 ? (
               <p className="mt-3 text-xs text-slate-500 dark:text-[#A3A3A3]">
                 {copy.dashboard.noAuditYet}
               </p>

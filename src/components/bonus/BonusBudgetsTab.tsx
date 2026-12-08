@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Building2, Coins, Save, Wallet } from 'lucide-react';
+import { AlertTriangle, Building2, Coins, Lock, Save, Wallet } from 'lucide-react';
 import type {
   BonusDashboardPayload,
   BonusRolloverPolicy,
@@ -16,6 +16,8 @@ interface BonusBudgetsTabProps {
   copy: BonusCopyDictionary;
   locale: Locale;
   canManageBudgets: boolean;
+  canManageMonthlyBudgets: boolean;
+  canUseDepartmentBudgets: boolean;
   onRefresh: () => Promise<void>;
   onError: (msg: string) => void;
   onNotice: (msg: string) => void;
@@ -30,6 +32,8 @@ export function BonusBudgetsTab({
   copy,
   locale,
   canManageBudgets,
+  canManageMonthlyBudgets,
+  canUseDepartmentBudgets,
   onRefresh,
   onError,
   onNotice,
@@ -304,7 +308,7 @@ export function BonusBudgetsTab({
               {copy.budgets.focusCoinsSeparateNote}
             </p>
           </div>
-          {canManageBudgets && (
+          {canManageBudgets && canManageMonthlyBudgets && (
             <button
               type="submit"
               disabled={savingBudget}
@@ -316,7 +320,23 @@ export function BonusBudgetsTab({
           )}
         </div>
 
-        <fieldset disabled={!canManageBudgets} className="space-y-5 disabled:opacity-75">
+        {!canManageMonthlyBudgets && (
+          <div className="flex items-center gap-2.5 rounded-xl border border-[#F5C518]/35 bg-[#F5C518]/10 px-4 py-3 text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+            <Lock className="h-4 w-4 shrink-0" />
+            <span>
+              {locale === 'he'
+                ? 'ניהול תקציבי מטבעות חודשיים זמין החל מחבילת Growth.'
+                : locale === 'ka'
+                ? 'ყოველთვიური მონეტების ბიუჯეტები ხელმისაწვდომია Growth გეგმიდან.'
+                : 'Monthly coin & reward budgets are available starting on the Growth plan.'}
+            </span>
+          </div>
+        )}
+
+        <fieldset
+          disabled={!canManageBudgets || !canManageMonthlyBudgets}
+          className="space-y-5 disabled:opacity-65"
+        >
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             <label className="space-y-1.5 text-xs font-medium text-slate-700 dark:text-[#CFCFCF]">
               <span>
@@ -532,9 +552,25 @@ export function BonusBudgetsTab({
               {copy.budgets.deptAllocationsSubtitle}
             </p>
           </div>
+          {!canUseDepartmentBudgets && (
+            <span className="rounded-lg border border-[#F5C518]/40 bg-[#F5C518]/10 px-2.5 py-0.5 text-[11px] font-bold text-[#8B6D1B] dark:text-[#FFE26A]">
+              Enterprise
+            </span>
+          )}
         </div>
 
-        {!activeBudget ? (
+        {!canUseDepartmentBudgets ? (
+          <div className="flex items-center gap-2.5 rounded-xl border border-dashed border-[#F5C518]/40 bg-[#F5C518]/5 p-4 text-xs text-[#8B6D1B] dark:text-[#FFE26A]">
+            <Lock className="h-4 w-4 shrink-0" />
+            <span>
+              {locale === 'he'
+                ? 'הקצאת תקציבי משנה לפי מחלקה זמינה למנויי Enterprise בלבד.'
+                : locale === 'ka'
+                ? 'დეპარტამენტების ქვებიუჯეტები ხელმისაწვდომია მხოლოდ Enterprise გეგმაში.'
+                : 'Department-level sub-budget allocations require an active Enterprise subscription.'}
+            </span>
+          </div>
+        ) : !activeBudget ? (
           <p className="rounded-xl border border-dashed border-[#E2DED5] bg-[#F7F6F2] p-4 text-xs text-slate-600 dark:border-white/10 dark:bg-[#0B0B0B] dark:text-[#A3A3A3]">
             {copy.budgets.noBudgetForMonth}
           </p>

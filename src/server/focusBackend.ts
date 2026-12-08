@@ -219,10 +219,15 @@ const BUSINESS_PLAN_CATALOG: BusinessPlanOption[] = (['starter', 'growth', 'ente
     const def = OFFICIAL_PLAN_MATRIX[tier];
     return {
       id: def.tier,
+      tier: def.tier,
       name: def.name,
       monthlyPriceUsd: def.monthlyPriceUsd,
+      annualPriceUsd: def.annualPriceUsd ?? Math.round(def.monthlyPriceUsd * 12 * 0.9),
       includedSeats: def.includedSeats,
+      maxTeams: def.maxTeams,
+      allowsAdditionalSeats: def.allowsAdditionalSeats,
       perExtraSeatUsd: def.perExtraSeatUsd,
+      features: [...def.features],
       highlights: [...def.highlights],
     };
   }
@@ -270,10 +275,15 @@ function getEffectivePlanCatalog(db?: FocusDatabaseSchema): BusinessPlanOption[]
     .filter((p) => p.active !== false)
     .map((p) => ({
       id: p.tier,
+      tier: p.tier,
       name: p.name,
       monthlyPriceUsd: p.monthlyPriceUsd,
+      annualPriceUsd: p.annualPriceUsd ?? Math.round(p.monthlyPriceUsd * 12 * 0.9),
       includedSeats: p.includedSeats,
+      maxTeams: p.maxTeams,
+      allowsAdditionalSeats: p.allowsAdditionalSeats,
       perExtraSeatUsd: p.perExtraSeatUsd,
+      features: [...p.features],
       highlights: [...p.highlights],
     }));
 }
@@ -2586,7 +2596,14 @@ export class FocusBackendService {
       db.platformSettings.trialEnabled === undefined ||
       db.platformSettings.allowManagerToAdminPromotion === undefined ||
       !Array.isArray(db.platformPlans) ||
-      db.platformPlans.length === 0;
+      db.platformPlans.length === 0 ||
+      db.platformPlans.some(
+        (p) =>
+          p.tier === 'growth' &&
+          !p.updatedById &&
+          Array.isArray(p.highlights) &&
+          p.highlights.some((h) => h.includes('departments & branches'))
+      );
     const needsAuditSeal = (db.auditLogs ?? []).some(
       (a) => typeof a.sequence !== 'number' || !a.entryHash
     );
@@ -2838,6 +2855,17 @@ export class FocusBackendService {
           ...p,
           highlights: [...p.highlights],
         }));
+      } else {
+        for (const p of draft.platformPlans) {
+          if (
+            p.tier === 'growth' &&
+            !p.updatedById &&
+            Array.isArray(p.highlights) &&
+            p.highlights.some((h) => h.includes('departments & branches'))
+          ) {
+            p.highlights = [...OFFICIAL_PLAN_MATRIX.growth.highlights];
+          }
+        }
       }
 
       // 3. Backfill Business Admin granular permissions safely (preserving legacy work:admin capabilities)
@@ -5275,6 +5303,7 @@ export class FocusBackendService {
       daysRemaining: orgSub?.endDate
         ? Math.max(0, Math.ceil((Date.parse(orgSub.endDate) - nowMs) / 86_400_000))
         : undefined,
+      scheduledPlanChange: orgSub?.scheduledPlanChange,
     };
 
     const auditLogs = isSuperAdmin
@@ -6763,6 +6792,16 @@ export class FocusBackendService {
       item.stock -= 1;
 
       const org = db.organizations.find((o) => o.id === orgId);
+      if (org && org.domain === 'work') {
+        assertOrgEntitlementInDb(
+          db,
+          org,
+          'focus_coins_standard',
+          user,
+          'api_guard',
+          'FocusCoins redemption requires an active FOCUS Rewards subscription.'
+        );
+      }
       const entSnap = org ? evaluateOrganizationEntitlements(db, org, nowMs) : null;
       const activeWorkflow =
         entSnap?.featureMap.enterprise_approval_workflows
@@ -7066,16 +7105,6 @@ export class FocusBackendService {
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       const org = db.organizations.find((o) => o.id === orgId);
       if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
-      if (org.domain === 'work') {
-        assertOrgEntitlementInDb(
-          db,
-          org,
-          'customized_rewards_catalog',
-          actor,
-          'api_guard',
-          'Creating custom rewards or employer benefits requires FOCUS Growth or Enterprise.'
-        );
-      }
 
       if (org.domain === 'work') {
         if (input.structureType === 'branch' || input.structureType === 'storefront') {
@@ -7436,6 +7465,16 @@ export class FocusBackendService {
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       const org = db.organizations.find((o) => o.id === orgId);
       if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+      if (org.domain === 'work') {
+        assertOrgEntitlementInDb(
+          db,
+          org,
+          'customized_rewards_catalog',
+          actor,
+          'api_guard',
+          'Creating custom rewards or employer benefits requires FOCUS Growth or Enterprise.'
+        );
+      }
 
       const category =
         (input.category ?? '').trim() ||
@@ -10342,8 +10381,10 @@ export class FocusBackendService {
   ): AdvancedAnalyticsPayload {
     const orgId = this.resolveEffectiveOrgIdChecked(actor, filters.orgId);
     const org = db.organizations.find((o) => o.id === orgId);
+    let hasEnterpriseAnalytics = !org || org.domain !== 'work' || isPlatformAdmin(actor.role);
     if (org && org.domain === 'work' && !isPlatformAdmin(actor.role)) {
       const entSnap = assertOrgEntitlementInDb(db, org, 'basic_weekly_analytics', actor, 'api_guard');
+      hasEnterpriseAnalytics = Boolean(entSnap.featureMap.enterprise_analytics);
       if (!entSnap.featureMap.full_analytics_center) {
         if (
           (filters.preset && filters.preset !== 'today' && filters.preset !== 'week') ||
@@ -10379,6 +10420,25 @@ export class FocusBackendService {
             403,
             'FEATURE_NOT_INCLUDED',
             'Per-employee analytics filtering requires FOCUS Growth or Enterprise.'
+          );
+        }
+      }
+      if (filters.structureId && filters.structureId !== 'all') {
+        const targetStruct = db.structures.find(
+          (s) => s.id === filters.structureId && s.organizationId === org.id
+        );
+        if (
+          targetStruct &&
+          (targetStruct.structureType === 'branch' || targetStruct.structureType === 'storefront') &&
+          !entSnap.featureMap.multi_branch_hierarchy
+        ) {
+          assertOrgEntitlementInDb(
+            db,
+            org,
+            'multi_branch_hierarchy',
+            actor,
+            'api_guard',
+            'Multi-branch analytics filtering requires FOCUS Enterprise.'
           );
         }
       }
@@ -10918,6 +10978,79 @@ export class FocusBackendService {
       });
     }
 
+    let enterpriseAnalyticsSummary: AdvancedAnalyticsPayload['enterpriseAnalyticsSummary'];
+    if (hasEnterpriseAnalytics && org) {
+      const deptBudgets = (db.departmentBudgets ?? []).filter((b) => b.organizationId === orgId);
+      const slaConfig = (db.enterpriseSlaConfigs ?? []).find((s) => s.organizationId === orgId) ?? null;
+      const monthPrefix = new Date(nowMs).toISOString().slice(0, 7);
+      const currentMonthCoinsForStruct = (structIds: Set<string>) =>
+        db.ledger
+          .filter(
+            (l) =>
+              l.organizationId === orgId &&
+              l.entryType === 'credit' &&
+              l.createdAt.startsWith(monthPrefix) &&
+              orgUsers.some((u) => u.id === l.userId && u.structureId && structIds.has(u.structureId))
+          )
+          .reduce((sum, l) => sum + l.amount, 0);
+
+      const branchComparison = visibleStructures.map((st) => {
+        const subTreeIds = new Set(expandStructureHierarchy(orgStructures, [st.id]));
+        const stMembers = orgUsers.filter((u) => u.structureId && subTreeIds.has(u.structureId));
+        const stMemberIds = new Set(stMembers.map((u) => u.id));
+        const stCompletedSessions = completedFocusSessions.filter((s) => stMemberIds.has(s.userId));
+        const stFocusMinutes = Math.round(
+          stCompletedSessions.reduce((sum, s) => sum + s.elapsedFocusedSeconds / 60, 0)
+        );
+        const stTasks = periodTasks.filter(
+          (t) =>
+            (t.structureId && subTreeIds.has(t.structureId)) ||
+            (t.assignedToUserId && stMemberIds.has(t.assignedToUserId))
+        );
+        const stTasksDone = stTasks.filter((t) => t.status === 'completed').length;
+        const stCoinsEarned = periodLedger
+          .filter((l) => l.entryType === 'credit' && stMemberIds.has(l.userId))
+          .reduce((sum, l) => sum + l.amount, 0);
+        const budgetRec = deptBudgets.find((b) => b.structureId === st.id);
+        const monthCoins = budgetRec ? currentMonthCoinsForStruct(subTreeIds) : 0;
+        const utilPct =
+          budgetRec && budgetRec.monthlyCoinBudget > 0
+            ? Math.round((monthCoins / budgetRec.monthlyCoinBudget) * 100)
+            : undefined;
+        return {
+          structureId: st.id,
+          name: st.name,
+          structureType: st.structureType,
+          activeMembersCount: stMembers.filter((u) => activeMembersSet.has(u.id)).length,
+          focusMinutes: stFocusMinutes,
+          completedSessionsCount: stCompletedSessions.length,
+          taskCompletionRatePct: stTasks.length > 0 ? Math.round((stTasksDone / stTasks.length) * 100) : 0,
+          coinsEarned: stCoinsEarned,
+          monthlyCoinBudget: budgetRec?.monthlyCoinBudget,
+          monthlyCashBudgetUsd: budgetRec?.monthlyCashBudgetUsd,
+          budgetUtilizationPct: utilPct,
+        };
+      });
+
+      const departmentBudgets = deptBudgets.map((b) => {
+        const subTreeIds = new Set(expandStructureHierarchy(orgStructures, [b.structureId]));
+        const currentMonthCoinsUsed = currentMonthCoinsForStruct(subTreeIds);
+        const utilizationPct =
+          b.monthlyCoinBudget > 0 ? Math.round((currentMonthCoinsUsed / b.monthlyCoinBudget) * 100) : 0;
+        return {
+          ...b,
+          currentMonthCoinsUsed,
+          utilizationPct,
+        };
+      });
+
+      enterpriseAnalyticsSummary = {
+        branchComparison,
+        slaConfig,
+        departmentBudgets,
+      };
+    }
+
     return {
       appliedRange: {
         preset,
@@ -10967,6 +11100,7 @@ export class FocusBackendService {
       },
       memberAssistance,
       insights,
+      ...(enterpriseAnalyticsSummary ? { enterpriseAnalyticsSummary } : {}),
     };
   }
 
@@ -11732,6 +11866,8 @@ export class FocusBackendService {
         };
       }
 
+      const planTierEffective = input.planTier ?? (org.domain === 'school' ? 'institutional' : 'enterprise');
+      const subPlanDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(planTierEffective)];
       const subscription: TenantSubscriptionRecord = {
         id: subId,
         organizationId: org.id,
@@ -11742,12 +11878,16 @@ export class FocusBackendService {
         contactEmail: adminEmail,
         contactPhone: org.contactPhone!,
         planName,
-        planTier: input.planTier ?? (org.domain === 'school' ? 'institutional' : 'enterprise'),
+        planTier: planTierEffective,
         billingCycle: cycle,
         monthlyPriceUsd,
         contractPriceUsd: contractTotalUsd,
         currency: org.currency,
         seatLimit,
+        includedSeats: subPlanDef.includedSeats,
+        additionalPurchasedSeats: subPlanDef.allowsAdditionalSeats
+          ? Math.max(0, seatLimit - subPlanDef.includedSeats)
+          : 0,
         originalStartDate: startIso,
         startDate: startIso,
         endDate: endIso,
@@ -12067,6 +12207,13 @@ export class FocusBackendService {
             sub.seatLimit = Math.min(25_000, Math.round(payload.seatLimit));
             org.seatLimit = sub.seatLimit;
           }
+          {
+            const changedPlanDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(sub.planTier)];
+            sub.includedSeats = changedPlanDef.includedSeats;
+            sub.additionalPurchasedSeats = changedPlanDef.allowsAdditionalSeats
+              ? Math.max(0, sub.seatLimit - changedPlanDef.includedSeats)
+              : 0;
+          }
           sub.contractPriceUsd = computeContractTotalUsd(sub.monthlyPriceUsd, sub.billingCycle);
           const activeCtr = (db.subscriptionContracts ?? []).find(
             (c) => c.organizationId === org.id && c.status === 'active'
@@ -12369,10 +12516,16 @@ export class FocusBackendService {
       // Update subscription & org strictly preserving ALL users, balances, tasks, store items, and history!
       sub.planName = planName;
       if (input.planTier) sub.planTier = input.planTier;
+      const renewPlanDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(sub.planTier)];
       sub.billingCycle = cycle;
       sub.monthlyPriceUsd = monthlyPriceUsd;
       sub.contractPriceUsd = contractTotalUsd;
       sub.seatLimit = seatLimit;
+      sub.includedSeats = renewPlanDef.includedSeats;
+      sub.additionalPurchasedSeats = renewPlanDef.allowsAdditionalSeats
+        ? Math.max(0, seatLimit - renewPlanDef.includedSeats)
+        : 0;
+      sub.scheduledPlanChange = undefined;
       sub.startDate = startIso;
       sub.endDate = endIso;
       sub.nextBillingDate = endIso;
@@ -12571,11 +12724,13 @@ export class FocusBackendService {
       db.tasks = (db.tasks ?? []).filter((t) => t.organizationId !== targetOrgId);
       db.goals = (db.goals ?? []).filter((g) => g.organizationId !== targetOrgId);
       db.storeItems = db.storeItems.filter((i) => i.organizationId !== targetOrgId);
+      db.rewardCategories = (db.rewardCategories ?? []).filter((c) => c.organizationId !== targetOrgId);
       db.redemptions = db.redemptions.filter((r) => r.organizationId !== targetOrgId);
       db.ledger = db.ledger.filter((l) => l.organizationId !== targetOrgId);
       db.challenges = db.challenges.filter((c) => c.organizationId !== targetOrgId);
       db.notifications = db.notifications.filter((n) => n.organizationId !== targetOrgId);
       db.invitations = (db.invitations ?? []).filter((inv) => inv.organizationId !== targetOrgId);
+      db.orgAccessCodes = (db.orgAccessCodes ?? []).filter((c) => c.organizationId !== targetOrgId);
       db.subscriptions = (db.subscriptions ?? []).filter((s) => s.organizationId !== targetOrgId);
       db.subscriptionContracts = (db.subscriptionContracts ?? []).filter(
         (c) => c.organizationId !== targetOrgId
@@ -12583,6 +12738,39 @@ export class FocusBackendService {
       db.subscriptionPayments = (db.subscriptionPayments ?? []).filter(
         (p) => p.organizationId !== targetOrgId
       );
+      db.temporaryEntitlementGrants = (db.temporaryEntitlementGrants ?? []).filter(
+        (g) => g.organizationId !== targetOrgId
+      );
+      db.additionalSeatPurchases = (db.additionalSeatPurchases ?? []).filter(
+        (p) => p.organizationId !== targetOrgId
+      );
+      db.entitlementViolations = (db.entitlementViolations ?? []).filter(
+        (v) => v.organizationId !== targetOrgId
+      );
+      db.departmentBudgets = (db.departmentBudgets ?? []).filter((b) => b.organizationId !== targetOrgId);
+      db.enterpriseSlaConfigs = (db.enterpriseSlaConfigs ?? []).filter((s) => s.organizationId !== targetOrgId);
+      db.approvalWorkflowConfigs = (db.approvalWorkflowConfigs ?? []).filter(
+        (w) => w.organizationId !== targetOrgId
+      );
+      db.bonusSettings = (db.bonusSettings ?? []).filter((b) => b.organizationId !== targetOrgId);
+      db.bonusBudgets = (db.bonusBudgets ?? []).filter((b) => b.organizationId !== targetOrgId);
+      db.bonusBudgetAllocations = (db.bonusBudgetAllocations ?? []).filter(
+        (a) => a.organizationId !== targetOrgId
+      );
+      db.bonusGoals = (db.bonusGoals ?? []).filter((g) => g.organizationId !== targetOrgId);
+      db.bonusGoalMeasurements = (db.bonusGoalMeasurements ?? []).filter(
+        (m) => m.organizationId !== targetOrgId
+      );
+      db.bonusGoalRevisions = (db.bonusGoalRevisions ?? []).filter((r) => r.organizationId !== targetOrgId);
+      db.bonusCycles = (db.bonusCycles ?? []).filter((c) => c.organizationId !== targetOrgId);
+      db.bonusRecommendations = (db.bonusRecommendations ?? []).filter(
+        (r) => r.organizationId !== targetOrgId
+      );
+      db.bonusApprovals = (db.bonusApprovals ?? []).filter((a) => a.organizationId !== targetOrgId);
+      db.bonusDistributions = (db.bonusDistributions ?? []).filter(
+        (d) => d.organizationId !== targetOrgId
+      );
+      db.bonusAuditEvents = (db.bonusAuditEvents ?? []).filter((e) => e.organizationId !== targetOrgId);
 
       this.rebuildTenantIndexes(db);
 
@@ -12848,10 +13036,9 @@ export class FocusBackendService {
       }
 
       const nextTier: SubscriptionPlanTier = patch.planTier ?? sub.planTier;
-      const nextSeats =
-        typeof patch.seatLimit === 'number' && Number.isFinite(patch.seatLimit)
-          ? Math.max(1, Math.min(25_000, Math.round(patch.seatLimit)))
-          : sub.seatLimit;
+      const nextOfficial = normalizeOfficialPlan(nextTier);
+      const curOfficial = normalizeOfficialPlan(sub.planTier);
+      const nextPlanDef = getEffectivePlanMatrixMap(db)[nextOfficial];
       const nextCycle: SubscriptionBillingCycle =
         patch.billingCycle === 'monthly' ||
         patch.billingCycle === 'quarterly' ||
@@ -12859,16 +13046,95 @@ export class FocusBackendService {
           ? patch.billingCycle
           : sub.billingCycle;
 
+      const requestedSeats =
+        typeof patch.seatLimit === 'number' && Number.isFinite(patch.seatLimit)
+          ? Math.max(1, Math.min(25_000, Math.round(patch.seatLimit)))
+          : patch.planTier !== undefined && nextOfficial !== curOfficial
+          ? Math.min(Math.max(sub.seatLimit, nextPlanDef.includedSeats), nextPlanDef.allowsAdditionalSeats ? 25_000 : nextPlanDef.includedSeats)
+          : sub.seatLimit;
+
+      const nowMs = Date.now();
+      const occupiedSeats = this.countOccupiedSeats(db, org.id, nowMs);
+      const isTierDowngrade = PLAN_RANK[nextOfficial] < PLAN_RANK[curOfficial];
+      const shouldScheduleDowngrade =
+        isTierDowngrade &&
+        !isPlatformAdmin(actor.role) &&
+        !sub.isTrial &&
+        sub.status === 'active' &&
+        Date.parse(sub.endDate) > nowMs &&
+        rawPatch.applyImmediately !== true;
+
+      if (!isPlatformAdmin(actor.role)) {
+        assertSeatLimitWithinPlanInDb(db, nextTier, requestedSeats, org, nowMs);
+        if (!shouldScheduleDowngrade && requestedSeats < occupiedSeats) {
+          throw new ApiHttpError(
+            409,
+            'SEATS_IN_USE',
+            `Cannot reduce seats to ${requestedSeats} because ${occupiedSeats} employee seats or active invitations are currently in use.`
+          );
+        }
+      }
+
       if (patch.planTier !== undefined || patch.seatLimit !== undefined || patch.billingCycle !== undefined) {
-        const computed = computeBusinessPlanPriceUsd(nextTier, nextSeats, sub.monthlyPriceUsd, db);
-        const cycleDiscount = nextCycle === 'annual' ? 0.9 : 1;
-        const discountedMonthly = Math.round(computed.monthlyPriceUsd * cycleDiscount);
+        if (shouldScheduleDowngrade) {
+          const targetSeats = Math.min(
+            Math.max(occupiedSeats, requestedSeats),
+            nextPlanDef.includedSeats
+          );
+          if (requestedSeats < occupiedSeats) {
+            throw new ApiHttpError(
+              409,
+              'SEATS_IN_USE',
+              `Cannot schedule downgrade to ${requestedSeats} seats while ${occupiedSeats} employee seats are occupied. Deactivate unused seats first.`
+            );
+          }
+          sub.scheduledPlanChange = {
+            targetPlanTier: nextOfficial,
+            targetBillingCycle: nextCycle,
+            targetSeatLimit: targetSeats,
+            effectiveAt: sub.endDate,
+            requestedById: actor.id,
+            requestedByName: actor.displayName,
+            requestedAt: now,
+            reason: patch.reason?.trim() || `Scheduled downgrade to ${nextPlanDef.name} at billing cycle end.`,
+          };
+          sub.updatedAt = now;
+          appendSubscriptionHistory(db, {
+            subscriptionId: sub.id,
+            organizationId: org.id,
+            organizationName: org.name,
+            action: 'plan_changed',
+            actorId: actor.id,
+            actorName: actor.displayName,
+            actorRole: actor.role,
+            reason: `Scheduled downgrade to ${nextPlanDef.name} (${targetSeats} seats) effective ${sub.endDate.slice(0, 10)}.`,
+            previousValues: { planName: prevPlan, seatLimit: prevSeats },
+            newValues: { scheduledPlanTier: nextOfficial, targetSeatLimit: targetSeats, effectiveAt: sub.endDate },
+            createdAt: now,
+          });
+          appendAudit(
+            db,
+            actor,
+            'BUSINESS_SUBSCRIPTION_UPDATE',
+            `Scheduled downgrade to ${nextPlanDef.name} (${targetSeats} seats) effective ${sub.endDate.slice(0, 10)}`,
+            org.id,
+            sub.id
+          );
+          return;
+        }
+
+        const priced = computeCanonicalPlanPricing(nextTier, requestedSeats, nextCycle, db);
         sub.planTier = nextTier;
-        sub.planName = computed.planName;
-        sub.seatLimit = nextSeats;
+        sub.planName = sub.isTrial ? `${priced.planName} (Trial)` : priced.planName;
+        sub.seatLimit = priced.seatLimit;
+        sub.includedSeats = priced.includedSeats;
+        sub.additionalPurchasedSeats = priced.allowsAdditionalSeats ? priced.extraSeats : 0;
         sub.billingCycle = nextCycle;
-        sub.monthlyPriceUsd = discountedMonthly;
-        sub.contractPriceUsd = computeContractTotalUsd(discountedMonthly, nextCycle);
+        sub.monthlyPriceUsd = sub.isTrial ? 0 : priced.monthlyPriceUsd;
+        sub.contractPriceUsd = sub.isTrial ? 0 : priced.contractTotalUsd;
+        if (PLAN_RANK[nextOfficial] >= PLAN_RANK[curOfficial]) {
+          sub.scheduledPlanChange = undefined;
+        }
 
         org.subscriptionPlan = sub.planName;
         org.seatLimit = sub.seatLimit;
@@ -13140,20 +13406,35 @@ export class FocusBackendService {
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
       const prevEnd = sub.endDate;
+      const scheduled = !input.planTier ? sub.scheduledPlanChange : undefined;
       const cycle: SubscriptionBillingCycle =
         input.billingCycle === 'monthly' ||
         input.billingCycle === 'quarterly' ||
         input.billingCycle === 'annual'
           ? input.billingCycle
-          : sub.billingCycle;
-      const nextTier: SubscriptionPlanTier = input.planTier ?? sub.planTier;
+          : scheduled?.targetBillingCycle ?? sub.billingCycle;
+      const nextTier: SubscriptionPlanTier = input.planTier ?? scheduled?.targetPlanTier ?? sub.planTier;
+      const nextPlanDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(nextTier)];
       const nextSeats =
         typeof input.seatLimit === 'number' && Number.isFinite(input.seatLimit)
           ? Math.max(1, Math.min(25_000, Math.round(input.seatLimit)))
-          : sub.seatLimit;
-      const computed = computeBusinessPlanPriceUsd(nextTier, nextSeats, sub.monthlyPriceUsd, db);
-      const discountedMonthly = Math.round(computed.monthlyPriceUsd * (cycle === 'annual' ? 0.9 : 1));
-      const contractTotalUsd = computeContractTotalUsd(discountedMonthly, cycle);
+          : scheduled?.targetSeatLimit ?? Math.min(sub.seatLimit, nextPlanDef.allowsAdditionalSeats ? 25_000 : nextPlanDef.includedSeats);
+
+      if (!isPlatformAdmin(actor.role)) {
+        assertSeatLimitWithinPlanInDb(db, nextTier, nextSeats, org, nowMs);
+        const occupiedSeats = this.countOccupiedSeats(db, org.id, nowMs);
+        if (nextSeats < occupiedSeats) {
+          throw new ApiHttpError(
+            409,
+            'SEATS_IN_USE',
+            `Cannot renew with ${nextSeats} seats because ${occupiedSeats} employee seats are currently occupied.`
+          );
+        }
+      }
+
+      const priced = computeCanonicalPlanPricing(nextTier, nextSeats, cycle, db);
+      const discountedMonthly = priced.monthlyPriceUsd;
+      const contractTotalUsd = priced.contractTotalUsd;
 
       const baseStartMs = Math.max(nowMs, Date.parse(sub.endDate) || nowMs);
       const isAlreadyExpiredOrStopped =
@@ -13167,9 +13448,12 @@ export class FocusBackendService {
       const endIso = addBillingCycleIso(isAlreadyExpiredOrStopped ? nowMs : baseStartMs, cycle);
 
       sub.planTier = nextTier;
-      sub.planName = computed.planName;
+      sub.planName = priced.planName;
       sub.billingCycle = cycle;
-      sub.seatLimit = nextSeats;
+      sub.seatLimit = priced.seatLimit;
+      sub.includedSeats = priced.includedSeats;
+      sub.additionalPurchasedSeats = priced.allowsAdditionalSeats ? priced.extraSeats : 0;
+      sub.scheduledPlanChange = undefined;
       sub.monthlyPriceUsd = discountedMonthly;
       sub.contractPriceUsd = contractTotalUsd;
       sub.startDate = startIso;
@@ -13197,6 +13481,32 @@ export class FocusBackendService {
       org.monthlyPriceEstimate = sub.monthlyPriceUsd;
       org.subscriptionStatus = 'active';
       org.accessBlocked = false;
+
+      if (priced.allowsAdditionalSeats && priced.extraSeats > 0) {
+        if (!Array.isArray(db.additionalSeatPurchases)) db.additionalSeatPurchases = [];
+        const recordedExtra = (db.additionalSeatPurchases ?? [])
+          .filter((p) => p.organizationId === org.id && p.paymentStatus === 'paid' && Boolean(p.activatedAt))
+          .reduce((sum, p) => sum + Math.max(0, p.seatDelta), 0);
+        if (priced.extraSeats > recordedExtra) {
+          const delta = priced.extraSeats - recordedExtra;
+          db.additionalSeatPurchases.unshift({
+            id: generateId('seat'),
+            organizationId: org.id,
+            subscriptionId: sub.id,
+            seatDelta: delta,
+            unitPriceUsd: priced.perExtraSeatUsd,
+            totalAmountUsd: delta * priced.perExtraSeatUsd,
+            billingCycle: cycle,
+            paymentStatus: 'paid',
+            provider: 'manual',
+            activatedAt: now,
+            authorizedById: actor.id,
+            authorizedByName: actor.displayName,
+            reason: 'Included in Enterprise subscription renewal',
+            createdAt: now,
+          });
+        }
+      }
 
       let maxVersion = 0;
       for (const ctr of db.subscriptionContracts ?? []) {
@@ -15398,6 +15708,10 @@ export class FocusBackendService {
         contractPriceUsd,
         currency: org.currency,
         seatLimit,
+        includedSeats: selectedPlan.includedSeats,
+        additionalPurchasedSeats: selectedPlan.allowsAdditionalSeats
+          ? Math.max(0, seatLimit - selectedPlan.includedSeats)
+          : 0,
         originalStartDate: nowIso,
         startDate: nowIso,
         endDate: endIso,
@@ -15621,11 +15935,16 @@ export class FocusBackendService {
 
       const sub = (db.subscriptions ?? []).find((s) => s.organizationId === org.id);
       if (sub) {
+        const subPlanDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(sub.planTier)];
         sub.organizationName = org.name;
         sub.adminName = org.adminName ?? sub.adminName;
         sub.contactEmail = org.adminEmail ?? sub.contactEmail;
         sub.contactPhone = org.contactPhone ?? sub.contactPhone;
         sub.seatLimit = org.seatLimit ?? sub.seatLimit;
+        sub.includedSeats = subPlanDef.includedSeats;
+        sub.additionalPurchasedSeats = subPlanDef.allowsAdditionalSeats
+          ? Math.max(0, sub.seatLimit - subPlanDef.includedSeats)
+          : 0;
         sub.updatedAt = new Date().toISOString();
       }
 
@@ -16431,42 +16750,69 @@ export class FocusBackendService {
         db.platformPlans = DEFAULT_PLATFORM_PLANS.map((p) => ({ ...p, highlights: [...p.highlights] }));
       }
       const idx = db.platformPlans.findIndex((p) => p.tier === planInput.tier);
+      const officialDefaults = OFFICIAL_PLAN_MATRIX[normalizeOfficialPlan(planInput.tier)];
       const base: PlatformPlanConfigRecord =
         idx >= 0
           ? db.platformPlans[idx]!
           : {
               tier: planInput.tier,
-              name: `FOCUS ${planInput.tier}`,
-              monthlyPriceUsd: 199,
-              includedSeats: 25,
-              perExtraSeatUsd: 8,
-              highlights: [],
+              name: officialDefaults.name,
+              monthlyPriceUsd: officialDefaults.monthlyPriceUsd,
+              annualPriceUsd: officialDefaults.annualPriceUsd,
+              includedSeats: officialDefaults.includedSeats,
+              maxTeams: officialDefaults.maxTeams,
+              allowsAdditionalSeats: officialDefaults.allowsAdditionalSeats,
+              perExtraSeatUsd: officialDefaults.perExtraSeatUsd,
+              features: [...officialDefaults.features],
+              highlights: [...officialDefaults.highlights],
               active: true,
             };
+
+      const nextMonthly =
+        typeof planInput.monthlyPriceUsd === 'number' && Number.isFinite(planInput.monthlyPriceUsd)
+          ? Math.max(0, Math.round(planInput.monthlyPriceUsd))
+          : base.monthlyPriceUsd;
+      const nextAnnual =
+        typeof planInput.annualPriceUsd === 'number' && Number.isFinite(planInput.annualPriceUsd)
+          ? Math.max(0, Math.round(planInput.annualPriceUsd))
+          : planInput.monthlyPriceUsd !== undefined
+          ? Math.round(nextMonthly * 12 * 0.9)
+          : base.annualPriceUsd ?? Math.round(nextMonthly * 12 * 0.9);
 
       const updated: PlatformPlanConfigRecord = {
         ...base,
         name: typeof planInput.name === 'string' && planInput.name.trim().length >= 2 ? planInput.name.trim() : base.name,
-        monthlyPriceUsd:
-          typeof planInput.monthlyPriceUsd === 'number' && Number.isFinite(planInput.monthlyPriceUsd)
-            ? Math.max(0, Math.round(planInput.monthlyPriceUsd))
-            : base.monthlyPriceUsd,
-        annualPriceUsd:
-          typeof planInput.annualPriceUsd === 'number' && Number.isFinite(planInput.annualPriceUsd)
-            ? Math.max(0, Math.round(planInput.annualPriceUsd))
-            : base.annualPriceUsd ?? Math.round(base.monthlyPriceUsd * 10),
+        monthlyPriceUsd: nextMonthly,
+        annualPriceUsd: nextAnnual,
         includedSeats:
           typeof planInput.includedSeats === 'number' && Number.isFinite(planInput.includedSeats)
             ? Math.max(1, Math.min(25_000, Math.round(planInput.includedSeats)))
             : base.includedSeats,
+        maxTeams:
+          planInput.maxTeams === null
+            ? null
+            : typeof planInput.maxTeams === 'number' && Number.isFinite(planInput.maxTeams)
+            ? Math.max(1, Math.round(planInput.maxTeams))
+            : base.maxTeams ?? officialDefaults.maxTeams,
+        allowsAdditionalSeats:
+          typeof planInput.allowsAdditionalSeats === 'boolean'
+            ? planInput.allowsAdditionalSeats
+            : base.allowsAdditionalSeats ?? officialDefaults.allowsAdditionalSeats,
         perExtraSeatUsd:
           typeof planInput.perExtraSeatUsd === 'number' && Number.isFinite(planInput.perExtraSeatUsd)
             ? Math.max(0, Math.round(planInput.perExtraSeatUsd))
             : base.perExtraSeatUsd,
+        features: Array.isArray(planInput.features)
+          ? planInput.features.filter((f): f is EntitlementFeatureKey =>
+              (ALL_ENTITLEMENT_FEATURES as readonly string[]).includes(f)
+            )
+          : base.features ?? [...officialDefaults.features],
         highlights: Array.isArray(planInput.highlights)
           ? planInput.highlights.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim())
           : base.highlights,
         active: typeof planInput.active === 'boolean' ? planInput.active : base.active,
+        updatedAt: new Date().toISOString(),
+        updatedById: actor.id,
       };
 
       if (idx >= 0) {
@@ -16667,15 +17013,18 @@ export class FocusBackendService {
       params.billingCycle === 'annual' || params.billingCycle === 'quarterly'
         ? params.billingCycle
         : 'monthly';
+    const planMatrixDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(planTier)];
     const seatLimit = params.isTrial
       ? Math.max(5, Math.min(1000, Math.round(params.seatLimit ?? trialSeats)))
-      : Math.max(5, Math.min(25_000, Math.round(params.seatLimit ?? 50)));
+      : Math.max(5, Math.min(25_000, Math.round(params.seatLimit ?? planMatrixDef.includedSeats)));
 
-    const computedPlan = computeBusinessPlanPriceUsd(planTier, seatLimit, 449, db);
-    const monthlyPriceUsd = params.isTrial
-      ? 0
-      : Math.round(computedPlan.monthlyPriceUsd * (billingCycle === 'annual' ? 0.9 : 1));
-    const contractTotalUsd = params.isTrial ? 0 : computeContractTotalUsd(monthlyPriceUsd, billingCycle);
+    if (!params.isTrial) {
+      assertSeatLimitWithinPlanInDb(db, planTier, seatLimit, undefined, nowMs);
+    }
+
+    const computedPlan = computeCanonicalPlanPricing(planTier, seatLimit, billingCycle, db);
+    const monthlyPriceUsd = params.isTrial ? 0 : computedPlan.monthlyPriceUsd;
+    const contractTotalUsd = params.isTrial ? 0 : computedPlan.contractTotalUsd;
     const endIso = params.isTrial
       ? new Date(nowMs + trialDays * 86_400_000).toISOString()
       : addBillingCycleIso(nowMs, billingCycle);
@@ -16744,8 +17093,8 @@ export class FocusBackendService {
       id: structId,
       organizationId: org.id,
       domain: 'work',
-      structureType: 'department',
-      name: 'Core Operations',
+      structureType: params.isTrial || normalizeOfficialPlan(planTier) !== 'starter' ? 'department' : 'team',
+      name: normalizeOfficialPlan(planTier) === 'starter' && !params.isTrial ? 'Core Team' : 'Core Operations',
       leadUserId: ownerId,
       active: true,
       participantCount: 1,
@@ -16792,6 +17141,9 @@ export class FocusBackendService {
     if (!Array.isArray(db.subscriptionContracts)) db.subscriptionContracts = [];
     if (!Array.isArray(db.subscriptionPayments)) db.subscriptionPayments = [];
 
+    const initialAdditionalSeats =
+      !params.isTrial && computedPlan.allowsAdditionalSeats ? computedPlan.extraSeats : 0;
+
     const sub: TenantSubscriptionRecord = {
       id: subId,
       organizationId: org.id,
@@ -16808,6 +17160,8 @@ export class FocusBackendService {
       contractPriceUsd: contractTotalUsd,
       currency,
       seatLimit,
+      includedSeats: computedPlan.includedSeats,
+      additionalPurchasedSeats: initialAdditionalSeats,
       originalStartDate: now,
       startDate: now,
       endDate: endIso,
@@ -16831,6 +17185,26 @@ export class FocusBackendService {
       updatedAt: now,
     };
     db.subscriptions.push(sub);
+
+    if (!params.isTrial && initialAdditionalSeats > 0) {
+      if (!Array.isArray(db.additionalSeatPurchases)) db.additionalSeatPurchases = [];
+      db.additionalSeatPurchases.unshift({
+        id: generateId('seat'),
+        organizationId: org.id,
+        subscriptionId: sub.id,
+        seatDelta: initialAdditionalSeats,
+        unitPriceUsd: computedPlan.perExtraSeatUsd,
+        totalAmountUsd: initialAdditionalSeats * computedPlan.perExtraSeatUsd,
+        billingCycle,
+        paymentStatus: 'paid',
+        provider: 'manual',
+        activatedAt: now,
+        authorizedById: ownerUser.id,
+        authorizedByName: ownerName,
+        reason: 'Initial Enterprise seat expansion during onboarding.',
+        createdAt: now,
+      });
+    }
 
     if (!params.isTrial) {
       db.subscriptionContracts.unshift({
@@ -16894,15 +17268,118 @@ export class FocusBackendService {
       createdAt: now,
     });
 
-    // Provision starter corporate rewards catalog scoped strictly to the new tenant
-    const templateItems = db.storeItems.filter((item) => item.organizationId === 'org-work-horizon' && item.active).slice(0, 4);
-    for (const tpl of templateItems) {
+    // Provision canonical Standard Rewards Catalog scoped strictly to the new tenant
+    const standardCatalogTemplates: Array<
+      Omit<RewardStoreItemRecord, 'id' | 'organizationId' | 'createdAt' | 'updatedAt' | 'updatedBy'>
+    > = [
+      {
+        domain: 'work',
+        title: 'Artisan Coffee & Lunch Voucher',
+        description: 'Specialty coffee and lunch voucher for productive deep-work milestones.',
+        category: 'Food & Dining',
+        coinCost: 140,
+        imageUrl: '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+        featured: false,
+        popular: true,
+        isNew: false,
+        stock: 50,
+        active: true,
+        targetAudience: 'all',
+        benefitType: 'third_party_voucher',
+        requiresApproval: false,
+        recordedCostUsd: 20,
+        fulfillmentType: 'live',
+        providerType: 'organization',
+        redemptionTerms: 'Present digital voucher code upon manager confirmation.',
+      },
+      {
+        domain: 'work',
+        title: 'Wellness Club & Recovery Pass',
+        description: 'Monthly fitness, mindfulness, or spa recovery credit for sustainable focus.',
+        category: 'Wellness & Lifestyle',
+        coinCost: 310,
+        imageUrl: '/src/assets/images/reward_wellness_spa_fitness_1796230424162.jpg',
+        featured: true,
+        popular: true,
+        isNew: false,
+        stock: 25,
+        active: true,
+        targetAudience: 'all',
+        benefitType: 'third_party_voucher',
+        requiresApproval: false,
+        recordedCostUsd: 45,
+        fulfillmentType: 'live',
+        providerType: 'organization',
+        redemptionTerms: 'Redeemable at partner wellness venues upon People Ops verification.',
+      },
+      {
+        domain: 'work',
+        title: 'Flexible Remote Deep-Work Day',
+        description: 'Employer-approved half-day early release or dedicated remote focus day.',
+        category: 'Time & Flexibility',
+        coinCost: 360,
+        imageUrl: '/src/assets/images/benefit_time_flexibility_1796228555709.jpg',
+        featured: true,
+        popular: true,
+        isNew: true,
+        stock: 20,
+        active: true,
+        targetAudience: 'employees',
+        benefitType: 'non_monetary_privilege',
+        requiresApproval: true,
+        employerApproved: true,
+        employerApprovedById: ownerUser.id,
+        employerApprovedAt: now,
+        fulfillmentType: 'live',
+        providerType: 'organization',
+        redemptionTerms: 'Coordinate at least 48 hours ahead with your team lead.',
+      },
+      {
+        domain: 'work',
+        title: 'Executive Dining & Bistro Voucher',
+        description: 'Curated dining voucher for evening hospitality and milestone celebrations.',
+        category: 'Food & Dining',
+        coinCost: 420,
+        imageUrl: '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+        featured: true,
+        popular: true,
+        isNew: false,
+        stock: 20,
+        active: true,
+        targetAudience: 'all',
+        benefitType: 'third_party_voucher',
+        requiresApproval: false,
+        recordedCostUsd: 65,
+        fulfillmentType: 'live',
+        providerType: 'organization',
+        redemptionTerms: 'Issued by People Operations for approved partner restaurants.',
+      },
+      {
+        domain: 'work',
+        title: 'Pro ANC Wireless Work Earbuds',
+        description: 'Active-noise-canceling earbuds designed for distraction-free focus sessions.',
+        category: 'Technology & Equipment',
+        coinCost: 690,
+        imageUrl: '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+        featured: true,
+        popular: false,
+        isNew: true,
+        stock: 10,
+        active: true,
+        targetAudience: 'all',
+        benefitType: 'third_party_voucher',
+        requiresApproval: false,
+        recordedCostUsd: 120,
+        fulfillmentType: 'live',
+        providerType: 'organization',
+        redemptionTerms: 'Fulfilled via workplace equipment dispatch after redemption approval.',
+      },
+    ];
+    for (const tpl of standardCatalogTemplates) {
       db.storeItems.push({
         ...tpl,
         id: generateId('rew'),
         organizationId: org.id,
-        domain: 'work',
-        allowedStructureIds: undefined,
         createdAt: now,
         updatedAt: now,
         updatedBy: ownerUser.id,
@@ -19115,6 +19592,785 @@ export class FocusBackendService {
       sizeBytes: snapshot.sizeBytes,
       sha256: snapshot.sha256,
       revision: snapshot.revision,
+    };
+  }
+
+  // === ENTERPRISE GOVERNANCE, AUDIT LOGS, PAID SEAT EXPANSION & ENTITLEMENT GRANTS ===
+
+  getAdminAuditLogs(
+    actorId: string,
+    filters: { limit?: number; offset?: number; targetOrgId?: string } = {}
+  ): { organizationId: string; totalCount: number; auditLogs: AuditLogRecord[] } {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization audit logs', filters.targetOrgId);
+    if (
+      !isFullOrgAdmin(actor.role) &&
+      !hasOrgAdminPermission(actor, 'view_audit') &&
+      !hasGranularPermission(actor, 'org:view_audit')
+    ) {
+      this.failAuthz(
+        actor.id,
+        403,
+        'PERMISSION_DENIED',
+        'Audit log access permission is required.'
+      );
+    }
+    const orgId = this.resolveEffectiveOrgIdChecked(actor, filters.targetOrgId);
+    const org = db.organizations.find((o) => o.id === orgId);
+    if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+    if (org.domain === 'work') {
+      assertOrgEntitlementInDb(
+        db,
+        org,
+        'enterprise_audit_logs',
+        actor,
+        'api_guard',
+        'Organization audit logs and change history require FOCUS Enterprise.'
+      );
+    }
+
+    const scopedLogs = db.auditLogs
+      .filter((a) => a.organizationId === org.id && a.resourceType !== 'platform')
+      .slice()
+      .sort((a, b) => (b.sequence ?? 0) - (a.sequence ?? 0));
+    const offset = Math.max(0, Math.round(Number(filters.offset ?? 0) || 0));
+    const limit = Math.max(1, Math.min(500, Math.round(Number(filters.limit ?? 100) || 100)));
+    return {
+      organizationId: org.id,
+      totalCount: scopedLogs.length,
+      auditLogs: scopedLogs.slice(offset, offset + limit),
+    };
+  }
+
+  getEnterpriseGovernance(
+    actorId: string,
+    targetOrgId?: string
+  ): {
+    organizationId: string;
+    entitlements: OrganizationEntitlementSnapshot;
+    slaConfig: EnterpriseSlaConfigRecord | null;
+    departmentBudgets: DepartmentBudgetAllocationRecord[];
+    approvalWorkflow: ApprovalWorkflowConfigRecord | null;
+  } {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'enterprise governance configuration', targetOrgId);
+    if (
+      !isFullOrgAdmin(actor.role) &&
+      !isBranchAdmin(actor.role) &&
+      !hasOrgAdminPermission(actor, 'manage_settings')
+    ) {
+      this.failAuthz(
+        actor.id,
+        403,
+        'PERMISSION_DENIED',
+        'Administrator access is required to view enterprise governance configuration.'
+      );
+    }
+    const orgId = this.resolveEffectiveOrgIdChecked(actor, targetOrgId);
+    const org = db.organizations.find((o) => o.id === orgId);
+    if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+    const entitlements = evaluateOrganizationEntitlements(db, org);
+    if (
+      org.domain === 'work' &&
+      !entitlements.featureMap.enterprise_sla_config &&
+      !entitlements.featureMap.enterprise_department_budgets &&
+      !entitlements.featureMap.enterprise_approval_workflows
+    ) {
+      assertOrgEntitlementInDb(
+        db,
+        org,
+        'enterprise_sla_config',
+        actor,
+        'api_guard',
+        'Enterprise governance controls (SLA, department budgets, and approval workflows) require FOCUS Enterprise.'
+      );
+    }
+
+    return {
+      organizationId: org.id,
+      entitlements,
+      slaConfig: entitlements.featureMap.enterprise_sla_config
+        ? (db.enterpriseSlaConfigs ?? []).find((s) => s.organizationId === org.id) ?? null
+        : null,
+      departmentBudgets: entitlements.featureMap.enterprise_department_budgets
+        ? (db.departmentBudgets ?? []).filter((b) => b.organizationId === org.id)
+        : [],
+      approvalWorkflow: entitlements.featureMap.enterprise_approval_workflows
+        ? (db.approvalWorkflowConfigs ?? []).find((w) => w.organizationId === org.id) ?? null
+        : null,
+    };
+  }
+
+  async upsertEnterpriseSla(
+    actorId: string,
+    payload: {
+      responseTargetHours: number;
+      uptimeCommitmentPct: number;
+      dedicatedSupportChannel: string;
+      escalationEmail: string;
+      escalationNotes?: string;
+      targetOrgId?: string;
+    }
+  ): Promise<{
+    slaConfig: EnterpriseSlaConfigRecord;
+    entitlements: OrganizationEntitlementSnapshot;
+  }> {
+    let resolvedOrgId = '';
+    await this.store.update((db) => {
+      ensureEntitlementCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'enterprise SLA configuration', payload.targetOrgId);
+      if (
+        !isBusinessOwner(actor.role) &&
+        !isFullOrgAdmin(actor.role) &&
+        !hasOrgAdminPermission(actor, 'manage_settings')
+      ) {
+        this.failAuthz(actor.id, 403, 'PERMISSION_DENIED', 'Organization settings permission is required.');
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, payload.targetOrgId);
+      resolvedOrgId = orgId;
+      const org = db.organizations.find((o) => o.id === orgId);
+      if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+      if (org.domain === 'work') {
+        assertOrgEntitlementInDb(
+          db,
+          org,
+          'enterprise_sla_config',
+          actor,
+          'api_guard',
+          'Customized SLA configuration requires FOCUS Enterprise.'
+        );
+      }
+
+      const responseTargetHours = Number(payload.responseTargetHours);
+      const uptimeCommitmentPct = Number(payload.uptimeCommitmentPct);
+      const channel = (payload.dedicatedSupportChannel ?? '').trim();
+      const email = (payload.escalationEmail ?? '').trim().toLowerCase();
+      if (!Number.isFinite(responseTargetHours) || responseTargetHours < 1 || responseTargetHours > 168) {
+        throw new ApiHttpError(400, 'INVALID_SLA_HOURS', 'SLA response target must be between 1 and 168 hours.');
+      }
+      if (!Number.isFinite(uptimeCommitmentPct) || uptimeCommitmentPct < 90 || uptimeCommitmentPct > 100) {
+        throw new ApiHttpError(400, 'INVALID_SLA_UPTIME', 'Uptime commitment must be between 90% and 100%.');
+      }
+      if (channel.length < 2) {
+        throw new ApiHttpError(400, 'INVALID_SUPPORT_CHANNEL', 'Dedicated support channel is required.');
+      }
+      if (!email.includes('@') || email.length < 5) {
+        throw new ApiHttpError(400, 'INVALID_ESCALATION_EMAIL', 'A valid escalation email is required.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const record: EnterpriseSlaConfigRecord = {
+        organizationId: org.id,
+        responseTargetHours: Math.round(responseTargetHours),
+        uptimeCommitmentPct: Math.round(uptimeCommitmentPct * 100) / 100,
+        dedicatedSupportChannel: channel,
+        escalationEmail: email,
+        escalationNotes: payload.escalationNotes?.trim() || undefined,
+        updatedById: actor.id,
+        updatedByName: actor.displayName,
+        updatedAt: nowIso,
+      };
+      const idx = db.enterpriseSlaConfigs!.findIndex((s) => s.organizationId === org.id);
+      if (idx >= 0) db.enterpriseSlaConfigs![idx] = record;
+      else db.enterpriseSlaConfigs!.push(record);
+
+      appendAudit(
+        db,
+        actor,
+        'ENTERPRISE_SLA_UPDATED',
+        `Updated Enterprise SLA (${record.responseTargetHours}h response, ${record.uptimeCommitmentPct}% uptime, ${record.dedicatedSupportChannel})`,
+        org.id,
+        org.id
+      );
+    });
+
+    const db = this.store.read();
+    const org = db.organizations.find((o) => o.id === resolvedOrgId)!;
+    return {
+      slaConfig: (db.enterpriseSlaConfigs ?? []).find((s) => s.organizationId === org.id)!,
+      entitlements: evaluateOrganizationEntitlements(db, org),
+    };
+  }
+
+  async upsertDepartmentBudget(
+    actorId: string,
+    payload: {
+      structureId: string;
+      monthlyCoinBudget: number;
+      monthlyCashBudgetUsd?: number;
+      alertThresholdPct?: number;
+      targetOrgId?: string;
+    }
+  ): Promise<{
+    departmentBudget: DepartmentBudgetAllocationRecord;
+    departmentBudgets: DepartmentBudgetAllocationRecord[];
+    entitlements: OrganizationEntitlementSnapshot;
+  }> {
+    let resolvedOrgId = '';
+    let savedId = '';
+    await this.store.update((db) => {
+      ensureEntitlementCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'departmental budget controls', payload.targetOrgId);
+      if (
+        !isBusinessOwner(actor.role) &&
+        !isFullOrgAdmin(actor.role) &&
+        !hasOrgAdminPermission(actor, 'manage_settings')
+      ) {
+        this.failAuthz(actor.id, 403, 'PERMISSION_DENIED', 'Organization settings permission is required.');
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, payload.targetOrgId);
+      resolvedOrgId = orgId;
+      const org = db.organizations.find((o) => o.id === orgId);
+      if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+      if (org.domain === 'work') {
+        assertOrgEntitlementInDb(
+          db,
+          org,
+          'enterprise_department_budgets',
+          actor,
+          'api_guard',
+          'Departmental budget controls require FOCUS Enterprise.'
+        );
+      }
+
+      const unit = db.structures.find(
+        (s) => s.id === payload.structureId && s.organizationId === org.id
+      );
+      if (!unit) {
+        throw new ApiHttpError(404, 'STRUCTURE_NOT_FOUND', 'Target department or branch not found in your organization.');
+      }
+
+      const monthlyCoinBudget = Number(payload.monthlyCoinBudget);
+      if (!Number.isFinite(monthlyCoinBudget) || monthlyCoinBudget < 0 || monthlyCoinBudget > 10_000_000) {
+        throw new ApiHttpError(400, 'INVALID_BUDGET', 'Monthly FocusCoins budget must be between 0 and 10,000,000.');
+      }
+      const monthlyCashBudgetUsd = Number(payload.monthlyCashBudgetUsd ?? 0);
+      if (!Number.isFinite(monthlyCashBudgetUsd) || monthlyCashBudgetUsd < 0 || monthlyCashBudgetUsd > 10_000_000) {
+        throw new ApiHttpError(400, 'INVALID_BUDGET', 'Monthly cash budget must be a non-negative amount.');
+      }
+      const alertThresholdPct = Math.max(1, Math.min(100, Math.round(Number(payload.alertThresholdPct ?? 80))));
+
+      const existing = db.departmentBudgets!.find(
+        (b) => b.organizationId === org.id && b.structureId === unit.id
+      );
+      const nowIso = new Date().toISOString();
+      const record: DepartmentBudgetAllocationRecord = {
+        id: existing?.id ?? generateId('dbud'),
+        organizationId: org.id,
+        structureId: unit.id,
+        structureName: unit.name,
+        monthlyCoinBudget: Math.round(monthlyCoinBudget),
+        monthlyCashBudgetUsd: Math.round(monthlyCashBudgetUsd * 100) / 100,
+        alertThresholdPct,
+        updatedById: actor.id,
+        updatedByName: actor.displayName,
+        updatedAt: nowIso,
+      };
+      savedId = record.id;
+      if (existing) {
+        const idx = db.departmentBudgets!.findIndex((b) => b.id === existing.id);
+        db.departmentBudgets![idx] = record;
+      } else {
+        db.departmentBudgets!.push(record);
+      }
+
+      appendAudit(
+        db,
+        actor,
+        'ENTERPRISE_DEPT_BUDGET_UPDATED',
+        `Set departmental budget for ${unit.name}: ${record.monthlyCoinBudget} FC / $${record.monthlyCashBudgetUsd}`,
+        org.id,
+        unit.id
+      );
+    });
+
+    const db = this.store.read();
+    const org = db.organizations.find((o) => o.id === resolvedOrgId)!;
+    const departmentBudgets = (db.departmentBudgets ?? []).filter((b) => b.organizationId === org.id);
+    return {
+      departmentBudget: departmentBudgets.find((b) => b.id === savedId)!,
+      departmentBudgets,
+      entitlements: evaluateOrganizationEntitlements(db, org),
+    };
+  }
+
+  async upsertApprovalWorkflow(
+    actorId: string,
+    payload: {
+      enabled: boolean;
+      autoApproveBelowCoins?: number;
+      requireManagerApproval?: boolean;
+      requireOwnerApprovalAboveCoins?: number;
+      approverRoles?: AppRole[];
+      targetOrgId?: string;
+    }
+  ): Promise<{
+    approvalWorkflow: ApprovalWorkflowConfigRecord;
+    entitlements: OrganizationEntitlementSnapshot;
+  }> {
+    let resolvedOrgId = '';
+    await this.store.update((db) => {
+      ensureEntitlementCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'enterprise approval workflows', payload.targetOrgId);
+      if (
+        !isBusinessOwner(actor.role) &&
+        !isFullOrgAdmin(actor.role) &&
+        !hasOrgAdminPermission(actor, 'manage_settings')
+      ) {
+        this.failAuthz(actor.id, 403, 'PERMISSION_DENIED', 'Organization settings permission is required.');
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, payload.targetOrgId);
+      resolvedOrgId = orgId;
+      const org = db.organizations.find((o) => o.id === orgId);
+      if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+      if (org.domain === 'work') {
+        assertOrgEntitlementInDb(
+          db,
+          org,
+          'enterprise_approval_workflows',
+          actor,
+          'api_guard',
+          'Reward approval queues and workflows require FOCUS Enterprise.'
+        );
+      }
+
+      const autoApproveBelowCoins = Math.max(
+        0,
+        Math.min(1_000_000, Math.round(Number(payload.autoApproveBelowCoins ?? 0) || 0))
+      );
+      const requireOwnerApprovalAboveCoins = Math.max(
+        0,
+        Math.min(1_000_000, Math.round(Number(payload.requireOwnerApprovalAboveCoins ?? 1000) || 0))
+      );
+      const allowedApproverRoles = new Set<AppRole>([
+        'work:owner',
+        'work:admin',
+        'work:branch_admin',
+        'work:manager',
+        'school:admin',
+        'school:branch_admin',
+        'school:teacher',
+      ]);
+      const cleanRoles = Array.isArray(payload.approverRoles)
+        ? Array.from(new Set(payload.approverRoles.filter((r) => allowedApproverRoles.has(r))))
+        : (['work:owner', 'work:admin', 'work:manager'] as AppRole[]);
+
+      const nowIso = new Date().toISOString();
+      const record: ApprovalWorkflowConfigRecord = {
+        organizationId: org.id,
+        enabled: Boolean(payload.enabled),
+        autoApproveBelowCoins,
+        requireManagerApproval: payload.requireManagerApproval !== false,
+        requireOwnerApprovalAboveCoins,
+        approverRoles: cleanRoles.length > 0 ? cleanRoles : ['work:owner'],
+        updatedById: actor.id,
+        updatedByName: actor.displayName,
+        updatedAt: nowIso,
+      };
+      const idx = db.approvalWorkflowConfigs!.findIndex((w) => w.organizationId === org.id);
+      if (idx >= 0) db.approvalWorkflowConfigs![idx] = record;
+      else db.approvalWorkflowConfigs!.push(record);
+
+      appendAudit(
+        db,
+        actor,
+        'ENTERPRISE_APPROVAL_WORKFLOW_UPDATED',
+        `Updated approval workflow (enabled=${record.enabled}, autoApprove<${record.autoApproveBelowCoins}, ownerAbove>=${record.requireOwnerApprovalAboveCoins})`,
+        org.id,
+        org.id
+      );
+    });
+
+    const db = this.store.read();
+    const org = db.organizations.find((o) => o.id === resolvedOrgId)!;
+    return {
+      approvalWorkflow: (db.approvalWorkflowConfigs ?? []).find((w) => w.organizationId === org.id)!,
+      entitlements: evaluateOrganizationEntitlements(db, org),
+    };
+  }
+
+  async purchaseAdditionalSeats(
+    actorId: string,
+    payload: {
+      additionalSeats: number;
+      reason?: string;
+      paymentConfirmed?: boolean;
+      targetOrgId?: string;
+    }
+  ): Promise<{
+    purchase: AdditionalSeatPurchaseRecord;
+    subscription: BusinessSubscriptionBundle;
+  }> {
+    let resolvedOrgId = '';
+    let purchaseRecord!: AdditionalSeatPurchaseRecord;
+
+    await this.store.update((db) => {
+      ensureEntitlementCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      const rawPayload = payload as Record<string, unknown>;
+      if (
+        rawPayload.paymentStatus !== undefined ||
+        rawPayload.status !== undefined ||
+        rawPayload.providerTransactionId !== undefined
+      ) {
+        this.failAuthz(
+          actor.id,
+          403,
+          'PAYMENT_STATUS_CLIENT_FORBIDDEN',
+          'Payment settlement status cannot be asserted directly by the client.'
+        );
+      }
+      if (!isBusinessOwner(actor.role) && !isPlatformAdmin(actor.role) && actor.role !== 'school:admin') {
+        this.failAuthz(
+          actor.id,
+          403,
+          'BILLING_OWNER_ONLY',
+          'Only the Business Owner or platform administrator can purchase additional seats.'
+        );
+      }
+      if (!isPlatformAdmin(actor.role) && isPaymentGatewayStrictMode()) {
+        throw new ApiHttpError(
+          402,
+          'PAYMENT_GATEWAY_VERIFICATION_REQUIRED',
+          'Seat expansion billing must be confirmed through a verified payment gateway webhook.'
+        );
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, payload.targetOrgId);
+      resolvedOrgId = orgId;
+      const org = db.organizations.find((o) => o.id === orgId);
+      const sub = (db.subscriptions ?? []).find((s) => s.organizationId === orgId);
+      if (!org || !sub) throw new ApiHttpError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription record not found.');
+
+      if (org.domain === 'work') {
+        assertOrgEntitlementInDb(
+          db,
+          org,
+          'enterprise_seat_expansion',
+          actor,
+          'seat_guard',
+          'Authorized paid seat expansion is available exclusively on FOCUS Enterprise.'
+        );
+      }
+
+      const seatDelta = Math.round(Number(payload.additionalSeats));
+      if (!Number.isFinite(seatDelta) || seatDelta < 1 || seatDelta > 10_000) {
+        throw new ApiHttpError(400, 'INVALID_SEAT_DELTA', 'Additional seats must be between 1 and 10,000.');
+      }
+
+      if (!isPlatformAdmin(actor.role) && !payload.paymentConfirmed) {
+        throw new ApiHttpError(
+          400,
+          'PAYMENT_CONFIRMATION_REQUIRED',
+          'Payment confirmation is required to activate additional seats.'
+        );
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const planDef = getEffectivePlanMatrixMap(db)[normalizeOfficialPlan(sub.planTier)];
+      const unitPriceUsd = planDef.perExtraSeatUsd > 0 ? planDef.perExtraSeatUsd : 4;
+      const cycleMultiplier = sub.billingCycle === 'annual' ? 12 * 0.9 : sub.billingCycle === 'quarterly' ? 3 : 1;
+      const totalAmountUsd = Math.round(seatDelta * unitPriceUsd * cycleMultiplier);
+
+      purchaseRecord = {
+        id: generateId('seat'),
+        organizationId: org.id,
+        subscriptionId: sub.id,
+        seatDelta,
+        unitPriceUsd,
+        totalAmountUsd,
+        billingCycle: sub.billingCycle,
+        paymentStatus: 'paid',
+        provider: 'manual',
+        activatedAt: nowIso,
+        authorizedById: actor.id,
+        authorizedByName: actor.displayName,
+        reason: payload.reason?.trim() || `Purchased +${seatDelta} additional Enterprise seats`,
+        createdAt: nowIso,
+      };
+      db.additionalSeatPurchases!.unshift(purchaseRecord);
+
+      const nextSeats = Math.min(25_000, sub.seatLimit + seatDelta);
+      const priced = computeCanonicalPlanPricing(sub.planTier, nextSeats, sub.billingCycle, db);
+      sub.seatLimit = priced.seatLimit;
+      sub.includedSeats = priced.includedSeats;
+      sub.additionalPurchasedSeats = Math.max(0, sub.seatLimit - priced.includedSeats);
+      sub.monthlyPriceUsd = sub.isTrial ? 0 : priced.monthlyPriceUsd;
+      sub.contractPriceUsd = sub.isTrial ? 0 : priced.contractTotalUsd;
+      sub.updatedAt = nowIso;
+
+      org.seatLimit = sub.seatLimit;
+      org.monthlyPriceEstimate = sub.monthlyPriceUsd;
+
+      const activeCtr = (db.subscriptionContracts ?? []).find(
+        (c) => c.organizationId === org.id && (c.status === 'active' || c.status === 'extended')
+      );
+      if (activeCtr) {
+        activeCtr.seatLimit = sub.seatLimit;
+        activeCtr.priceMonthlyUsd = sub.monthlyPriceUsd;
+        activeCtr.contractTotalUsd = sub.contractPriceUsd;
+      }
+
+      if (!Array.isArray(db.subscriptionPayments)) db.subscriptionPayments = [];
+      db.subscriptionPayments.unshift({
+        id: generateId('pay'),
+        subscriptionId: sub.id,
+        organizationId: org.id,
+        amountUsd: totalAmountUsd,
+        currency: 'USD',
+        status: 'paid',
+        billingPeriodStart: nowIso,
+        billingPeriodEnd: sub.endDate,
+        dueDate: nowIso,
+        paidAt: nowIso,
+        method: 'card',
+        invoiceNumber: `INV-${nowIso.slice(0, 4)}-${crypto.randomInt(1000, 9999)}`,
+        notes: `Enterprise seat expansion (+${seatDelta} seats at $${unitPriceUsd}/seat).`,
+        recordedById: actor.id,
+        recordedByName: actor.displayName,
+        createdAt: nowIso,
+      });
+
+      appendSubscriptionHistory(db, {
+        subscriptionId: sub.id,
+        organizationId: org.id,
+        organizationName: org.name,
+        action: 'plan_changed',
+        actorId: actor.id,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        reason: `Authorized paid expansion of +${seatDelta} Enterprise seats (new cap: ${sub.seatLimit}).`,
+        newValues: { seatLimit: sub.seatLimit, additionalSeatsAdded: seatDelta, amountUsd: totalAmountUsd },
+        createdAt: nowIso,
+      });
+
+      appendAudit(
+        db,
+        actor,
+        'BUSINESS_SUBSCRIPTION_SEATS_PURCHASED',
+        `Purchased +${seatDelta} additional Enterprise seats (total seats=${sub.seatLimit}, $${totalAmountUsd})`,
+        org.id,
+        purchaseRecord.id
+      );
+    });
+
+    return {
+      purchase: purchaseRecord,
+      subscription: this.getBusinessSubscription(actorId, resolvedOrgId),
+    };
+  }
+
+  async cancelScheduledPlanChange(actorId: string, targetOrgId?: string): Promise<BusinessSubscriptionBundle> {
+    let resolvedOrgId = '';
+    await this.store.update((db) => {
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      if (!isBusinessOwner(actor.role) && !isPlatformAdmin(actor.role) && actor.role !== 'school:admin') {
+        this.failAuthz(
+          actor.id,
+          403,
+          'BILLING_OWNER_ONLY',
+          'Only the Business Owner or platform administrator can cancel scheduled plan changes.'
+        );
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, targetOrgId);
+      resolvedOrgId = orgId;
+      const org = db.organizations.find((o) => o.id === orgId);
+      const sub = (db.subscriptions ?? []).find((s) => s.organizationId === orgId);
+      if (!org || !sub) throw new ApiHttpError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription record not found.');
+      if (!sub.scheduledPlanChange) {
+        throw new ApiHttpError(404, 'NO_SCHEDULED_CHANGE', 'No scheduled plan downgrade is pending.');
+      }
+
+      const prevTarget = sub.scheduledPlanChange.targetPlanTier;
+      sub.scheduledPlanChange = undefined;
+      sub.updatedAt = new Date().toISOString();
+
+      appendSubscriptionHistory(db, {
+        subscriptionId: sub.id,
+        organizationId: org.id,
+        organizationName: org.name,
+        action: 'plan_changed',
+        actorId: actor.id,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        reason: `Cancelled scheduled downgrade to ${prevTarget}; keeping ${sub.planName}.`,
+        createdAt: sub.updatedAt,
+      });
+
+      appendAudit(
+        db,
+        actor,
+        'BUSINESS_SUBSCRIPTION_SCHEDULED_CHANGE_CANCELLED',
+        `Cancelled scheduled downgrade to ${prevTarget} on ${org.name}`,
+        org.id,
+        sub.id
+      );
+    });
+
+    return this.getBusinessSubscription(actorId, resolvedOrgId);
+  }
+
+  getPlatformEntitlementAudit(actorId: string): FeatureEntitlementAuditBundle {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor || !isPlatformAdmin(actor.role)) {
+      this.failAuthz(
+        actorId,
+        403,
+        'PLATFORM_ADMIN_REQUIRED',
+        'Platform Super Admin access is required to view feature entitlement audits.'
+      );
+    }
+    return buildFeatureEntitlementAuditBundle(db, actor.organizationId);
+  }
+
+  async grantTemporaryEntitlement(
+    actorId: string,
+    payload: {
+      organizationId: string;
+      featureKey?: EntitlementFeatureKey;
+      extraSeats?: number;
+      expiresAt: string;
+      reason: string;
+      stepUpPassword?: string;
+    },
+    sid?: string
+  ): Promise<{ grant: TemporaryEntitlementGrantRecord; audit: FeatureEntitlementAuditBundle }> {
+    const preSnap = this.store.read();
+    const preActor = preSnap.users.find((u) => u.id === actorId);
+    if (!preActor || !isPlatformAdmin(preActor.role)) {
+      this.failAuthz(
+        actorId,
+        403,
+        'ROOT_SUPER_ADMIN_ONLY',
+        'Only the Root Platform Owner can issue temporary entitlement grants.'
+      );
+    }
+    const cleanReason = (payload.reason ?? '').trim();
+    if (cleanReason.length < 3) {
+      throw new ApiHttpError(400, 'REASON_REQUIRED', 'A written reason (at least 3 characters) is required.');
+    }
+    const expMs = Date.parse(payload.expiresAt ?? '');
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      throw new ApiHttpError(400, 'INVALID_EXPIRY', 'Temporary grant expiration must be a valid future timestamp.');
+    }
+    const hasFeature = Boolean(payload.featureKey);
+    const extraSeats =
+      typeof payload.extraSeats === 'number' && Number.isFinite(payload.extraSeats)
+        ? Math.round(payload.extraSeats)
+        : 0;
+    if (!hasFeature && extraSeats < 1) {
+      throw new ApiHttpError(400, 'INVALID_GRANT', 'Specify either a valid featureKey or at least 1 extra seat.');
+    }
+    if (payload.featureKey && !(ALL_ENTITLEMENT_FEATURES as readonly string[]).includes(payload.featureKey)) {
+      throw new ApiHttpError(400, 'INVALID_FEATURE_KEY', 'Unknown entitlement feature key.');
+    }
+
+    let createdGrant!: TemporaryEntitlementGrantRecord;
+    await this.store.update((db) => {
+      ensureEntitlementCollections(db);
+      const actor = this.assertMainCompanyOwner(db, actorId);
+      this.assertSuperAdminStepUp(db, actor, sid, payload.stepUpPassword);
+
+      const org = db.organizations.find((o) => o.id === payload.organizationId);
+      if (!org || org.id === actor.organizationId) {
+        throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Target customer organization not found.');
+      }
+
+      const nowIso = new Date().toISOString();
+      createdGrant = {
+        id: generateId('tgr'),
+        organizationId: org.id,
+        organizationName: org.name,
+        featureKey: payload.featureKey,
+        extraSeats: extraSeats >= 1 ? extraSeats : undefined,
+        reason: cleanReason,
+        grantedById: actor.id,
+        grantedByName: actor.displayName,
+        createdAt: nowIso,
+        expiresAt: new Date(expMs).toISOString(),
+        status: 'active',
+      };
+      db.temporaryEntitlementGrants!.unshift(createdGrant);
+
+      appendAudit(
+        db,
+        actor,
+        'ENTITLEMENT_TEMPORARY_GRANT_CREATED',
+        `Granted temporary entitlement (${createdGrant.featureKey ?? `+${createdGrant.extraSeats} seats`}) to ${org.name} until ${createdGrant.expiresAt.slice(0, 10)}: ${cleanReason}`,
+        actor.organizationId,
+        createdGrant.id
+      );
+    });
+
+    return {
+      grant: createdGrant,
+      audit: this.getPlatformEntitlementAudit(actorId),
+    };
+  }
+
+  async revokeTemporaryEntitlement(
+    actorId: string,
+    grantId: string,
+    payload: { reason: string; stepUpPassword?: string },
+    sid?: string
+  ): Promise<{ grant: TemporaryEntitlementGrantRecord; audit: FeatureEntitlementAuditBundle }> {
+    const preSnap = this.store.read();
+    const preActor = preSnap.users.find((u) => u.id === actorId);
+    if (!preActor || !isPlatformAdmin(preActor.role)) {
+      this.failAuthz(
+        actorId,
+        403,
+        'ROOT_SUPER_ADMIN_ONLY',
+        'Only the Root Platform Owner can revoke temporary entitlement grants.'
+      );
+    }
+    const cleanReason = (payload.reason ?? '').trim();
+    if (cleanReason.length < 3) {
+      throw new ApiHttpError(400, 'REASON_REQUIRED', 'A written revocation reason (at least 3 characters) is required.');
+    }
+
+    let revokedGrant!: TemporaryEntitlementGrantRecord;
+    await this.store.update((db) => {
+      ensureEntitlementCollections(db);
+      const actor = this.assertMainCompanyOwner(db, actorId);
+      this.assertSuperAdminStepUp(db, actor, sid, payload.stepUpPassword);
+
+      const grant = db.temporaryEntitlementGrants!.find((g) => g.id === grantId);
+      if (!grant) {
+        throw new ApiHttpError(404, 'GRANT_NOT_FOUND', 'Temporary entitlement grant not found.');
+      }
+      grant.status = 'revoked';
+      grant.revokedAt = new Date().toISOString();
+      grant.revokedById = actor.id;
+      grant.revokedReason = cleanReason;
+      revokedGrant = grant;
+
+      appendAudit(
+        db,
+        actor,
+        'ENTITLEMENT_TEMPORARY_GRANT_REVOKED',
+        `Revoked temporary entitlement grant ${grant.id} for ${grant.organizationName}: ${cleanReason}`,
+        actor.organizationId,
+        grant.id
+      );
+    });
+
+    return {
+      grant: revokedGrant,
+      audit: this.getPlatformEntitlementAudit(actorId),
     };
   }
 }

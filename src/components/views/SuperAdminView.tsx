@@ -35,14 +35,17 @@ import {
 } from '../../i18n/entityLocalizer';
 import { useI18n } from '../../i18n/I18nContext';
 import { SUPER_ADMIN_COPY } from '../../i18n/superAdminCopy';
-import type {
-  GlobalFinancialDashboardPayload,
-  PlatformPlanConfigRecord,
-  PlatformSettingsRecord,
-  SubscriptionBillingCycle,
-  SubscriptionDashboardBundle,
-  SubscriptionPlanTier,
-  SupportedCurrency,
+import {
+  ALL_ENTITLEMENT_FEATURES,
+  type EntitlementFeatureKey,
+  type FeatureEntitlementAuditBundle,
+  type GlobalFinancialDashboardPayload,
+  type PlatformPlanConfigRecord,
+  type PlatformSettingsRecord,
+  type SubscriptionBillingCycle,
+  type SubscriptionDashboardBundle,
+  type SubscriptionPlanTier,
+  type SupportedCurrency,
 } from '../../server/types';
 import type { InvitationDetails } from '../../services/focusApiClient';
 import { getSafeLogoUrl } from '../../shared/safeImageUrl';
@@ -94,17 +97,26 @@ export function SuperAdminView({
     createBusinessOnboardingInvite,
     revokeBusinessOnboardingInvite,
     regenerateBusinessOnboardingInvite,
+    fetchPlatformEntitlementAudit,
+    grantTemporaryEntitlement,
+    revokeTemporaryEntitlement,
   } = useFocusApp();
 
   const [tab, setTab] = useState<PlatformTab>('overview');
   const [stepUpModalOpen, setStepUpModalOpen] = useState(false);
   const [stepUpPasswordInput, setStepUpPasswordInput] = useState('');
 
-  // Financial & subscription live bundles
+  // Financial, subscription & entitlement audit live bundles
   const [financials, setFinancials] = useState<GlobalFinancialDashboardPayload | null>(null);
   const [financialReportMode, setFinancialReportMode] = useState<'monthly' | 'annual'>('monthly');
   const [subDashboard, setSubDashboard] = useState<SubscriptionDashboardBundle | null>(null);
   const [subStatusFilter, setSubStatusFilter] = useState<string>('all');
+  const [entitlementAudit, setEntitlementAudit] = useState<FeatureEntitlementAuditBundle | null>(null);
+  const [grantOrgId, setGrantOrgId] = useState('');
+  const [grantFeatureKey, setGrantFeatureKey] = useState<EntitlementFeatureKey | ''>('full_analytics_center');
+  const [grantExtraSeats, setGrantExtraSeats] = useState('0');
+  const [grantExpiresDays, setGrantExpiresDays] = useState('14');
+  const [grantReason, setGrantReason] = useState('');
 
   // Organizations filter, create, edit & delete state
   const [orgSearch, setOrgSearch] = useState('');
@@ -117,7 +129,7 @@ export function SuperAdminView({
   const [newOrgCurrency, setNewOrgCurrency] = useState<SupportedCurrency>('USD');
   const [newOrgPlanTier, setNewOrgPlanTier] = useState<SubscriptionPlanTier>('growth');
   const [newOrgBillingCycle, setNewOrgBillingCycle] = useState<SubscriptionBillingCycle>('monthly');
-  const [newOrgSeatLimit, setNewOrgSeatLimit] = useState('50');
+  const [newOrgSeatLimit, setNewOrgSeatLimit] = useState('100');
   const [newOrgStartTrial, setNewOrgStartTrial] = useState(false);
   const [newOrgRecordPayment, setNewOrgRecordPayment] = useState(false);
   const [newOrgGenerateInvite, setNewOrgGenerateInvite] = useState(true);
@@ -129,8 +141,8 @@ export function SuperAdminView({
   const [editOrgContactEmail, setEditOrgContactEmail] = useState('');
   const [editOrgContactPhone, setEditOrgContactPhone] = useState('');
   const [editOrgPlanTier, setEditOrgPlanTier] = useState<SubscriptionPlanTier>('growth');
-  const [editOrgMonthlyPrice, setEditOrgMonthlyPrice] = useState('490');
-  const [editOrgSeatLimit, setEditOrgSeatLimit] = useState('50');
+  const [editOrgMonthlyPrice, setEditOrgMonthlyPrice] = useState('449');
+  const [editOrgSeatLimit, setEditOrgSeatLimit] = useState('100');
   const [expandedOrgCommercialId, setExpandedOrgCommercialId] = useState<string | null>(null);
 
   // Protected org delete modal state
@@ -201,13 +213,15 @@ export function SuperAdminView({
   const refreshAllPlatformData = useCallback(async () => {
     if (!isPlatformAdmin) return;
     await loadPlatformControlOverview();
-    const [fin, subs] = await Promise.all([
+    const [fin, subs, entAudit] = await Promise.all([
       fetchGlobalFinancials(),
       fetchSubscriptionDashboard({ status: 'all' }),
+      fetchPlatformEntitlementAudit(),
     ]);
     if (fin) setFinancials(fin);
     if (subs) setSubDashboard(subs);
-  }, [isPlatformAdmin, loadPlatformControlOverview, fetchGlobalFinancials, fetchSubscriptionDashboard]);
+    if (entAudit) setEntitlementAudit(entAudit);
+  }, [isPlatformAdmin, loadPlatformControlOverview, fetchGlobalFinancials, fetchSubscriptionDashboard, fetchPlatformEntitlementAudit]);
 
   useEffect(() => {
     if (isPlatformAdmin) {
@@ -494,13 +508,18 @@ export function SuperAdminView({
   const handleSavePlan = async (tier: SubscriptionPlanTier) => {
     const draft = planDrafts[tier];
     if (!draft) return;
+    const monthly = Number(draft.monthlyPriceUsd) || 0;
+    const annual = Number(draft.annualPriceUsd) || Math.round(monthly * 12 * 0.9);
+    const isEnterprise = tier === 'enterprise';
     await upsertPlatformPlan({
       tier,
       name: draft.name,
-      monthlyPriceUsd: Number(draft.monthlyPriceUsd) || 0,
-      annualPriceUsd: Number(draft.annualPriceUsd) || Math.round((Number(draft.monthlyPriceUsd) || 0) * 10),
-      includedSeats: Math.max(1, Number(draft.includedSeats) || 25),
-      perExtraSeatUsd: Math.max(0, Number(draft.perExtraSeatUsd) || 0),
+      monthlyPriceUsd: monthly,
+      annualPriceUsd: annual,
+      includedSeats: Math.max(1, Number(draft.includedSeats) || (tier === 'starter' ? 25 : tier === 'growth' ? 100 : 350)),
+      maxTeams: tier === 'starter' ? (draft.maxTeams ?? 5) : null,
+      allowsAdditionalSeats: isEnterprise,
+      perExtraSeatUsd: isEnterprise ? Math.max(0, Number(draft.perExtraSeatUsd) || 0) : 0,
       active: draft.active,
     });
     await refreshAllPlatformData();
@@ -1748,7 +1767,9 @@ export function SuperAdminView({
                           <input
                             type="number"
                             min={0}
-                            value={draft.annualPriceUsd ?? draft.monthlyPriceUsd * 10}
+                            value={
+                              draft.annualPriceUsd ?? Math.round((draft.monthlyPriceUsd || 0) * 12 * 0.9)
+                            }
                             onChange={(e) =>
                               setPlanDrafts((prev) => ({
                                 ...prev,
@@ -1780,18 +1801,20 @@ export function SuperAdminView({
                         <div>
                           <label className="block text-[11px] text-slate-500 dark:text-[#A3A3A3]">
                             {saCopy.subs.extraSeatUsdLabel}
+                            {tier !== 'enterprise' ? ' (N/A)' : ''}
                           </label>
                           <input
                             type="number"
                             min={0}
-                            value={draft.perExtraSeatUsd}
+                            disabled={tier !== 'enterprise'}
+                            value={tier === 'enterprise' ? draft.perExtraSeatUsd : 0}
                             onChange={(e) =>
                               setPlanDrafts((prev) => ({
                                 ...prev,
                                 [tier]: { ...draft, perExtraSeatUsd: Number(e.target.value) || 0 },
                               }))
                             }
-                            className="mt-1 min-h-[36px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-[#FFFFFF]"
+                            className="mt-1 min-h-[36px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs disabled:opacity-50 dark:border-white/[0.1] dark:bg-[#141414] dark:text-[#FFFFFF]"
                           />
                         </div>
                       </div>
@@ -1810,6 +1833,174 @@ export function SuperAdminView({
                 );
               })}
             </div>
+          </div>
+
+          {/* Feature Entitlement Audit & Temporary Grants */}
+          <div className="luxury-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-950 dark:text-[#FFFFFF]">
+                  {locale === 'he'
+                    ? 'ביקורת זכאויות והרשאות זמניות (Entitlement Audit)'
+                    : locale === 'ka'
+                    ? 'უფლებების აუდიტი და დროებითი წვდომები'
+                    : 'Feature Entitlement Audit & Temporary Grants'}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                  {entitlementAudit
+                    ? `${entitlementAudit.summary.totalOrganizations} orgs · ${entitlementAudit.summary.violationCount} violations · ${entitlementAudit.violations.length} recent denials`
+                    : 'Contractual tier verification across all tenants'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  const res = await fetchPlatformEntitlementAudit();
+                  if (res) setEntitlementAudit(res);
+                }}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[#E2DED5] bg-white px-3 text-xs font-semibold text-slate-800 dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{saCopy.header.refreshBtn}</span>
+              </button>
+            </div>
+
+            {entitlementAudit &&
+              entitlementAudit.organizations.some(
+                (o) => o.complianceStatus === 'VIOLATION' || o.complianceStatus === 'WARNING'
+              ) && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 space-y-1">
+                  {entitlementAudit.organizations
+                    .filter((o) => o.complianceStatus === 'VIOLATION' || o.complianceStatus === 'WARNING')
+                    .map((orgRow) => (
+                      <p key={orgRow.organizationId}>
+                        <strong>{orgRow.organizationName}</strong> ({orgRow.complianceStatus}):{' '}
+                        {orgRow.complianceReasons.join(' · ')}
+                      </p>
+                    ))}
+                </div>
+              )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!grantOrgId || !grantReason.trim()) return;
+                const days = Math.max(1, Number(grantExpiresDays) || 14);
+                const expiresAt = new Date(Date.now() + days * 86_400_000).toISOString();
+                const res = await grantTemporaryEntitlement({
+                  organizationId: grantOrgId,
+                  featureKey: grantFeatureKey || undefined,
+                  extraSeats: Number(grantExtraSeats) > 0 ? Number(grantExtraSeats) : undefined,
+                  expiresAt,
+                  reason: grantReason.trim(),
+                });
+                if (res) {
+                  setEntitlementAudit(res.audit);
+                  setGrantReason('');
+                }
+              }}
+              className="grid grid-cols-1 gap-3 rounded-xl border border-[#E2DED5] bg-[#F7F6F2] p-4 dark:border-white/[0.08] dark:bg-[#0A0A0A] sm:grid-cols-2 lg:grid-cols-6"
+            >
+              <select
+                required
+                value={grantOrgId}
+                onChange={(e) => setGrantOrgId(e.target.value)}
+                aria-label="Target Organization"
+                className="min-h-[36px] rounded-lg border border-[#E2DED5] bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+              >
+                <option value="">Select org...</option>
+                {organizations.map((o) => (
+                  <option key={o.organization.id} value={o.organization.id}>
+                    {o.organization.name} ({o.organization.subscriptionPlan})
+                  </option>
+                ))}
+              </select>
+              <select
+                value={grantFeatureKey}
+                onChange={(e) => setGrantFeatureKey(e.target.value as EntitlementFeatureKey | '')}
+                aria-label="Feature Key"
+                className="min-h-[36px] rounded-lg border border-[#E2DED5] bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+              >
+                <option value="">(Seat override only)</option>
+                {ALL_ENTITLEMENT_FEATURES.map((fk) => (
+                  <option key={fk} value={fk}>
+                    {fk}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min={0}
+                max={1000}
+                value={grantExtraSeats}
+                onChange={(e) => setGrantExtraSeats(e.target.value)}
+                placeholder="Extra seats"
+                className="min-h-[36px] rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+              />
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={grantExpiresDays}
+                onChange={(e) => setGrantExpiresDays(e.target.value)}
+                placeholder="Days"
+                className="min-h-[36px] rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+              />
+              <input
+                type="text"
+                required
+                minLength={3}
+                value={grantReason}
+                onChange={(e) => setGrantReason(e.target.value)}
+                placeholder="Audit reason..."
+                className="min-h-[36px] rounded-lg border border-[#E2DED5] bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={busy || !grantOrgId || grantReason.trim().length < 3}
+                className="btn-gold-luxury min-h-[36px] rounded-lg px-3 text-xs font-semibold disabled:opacity-50"
+              >
+                Grant Temporary Access
+              </button>
+            </form>
+
+            {entitlementAudit && entitlementAudit.temporaryGrants.length > 0 && (
+              <div className="divide-y divide-[#E2DED5] text-xs dark:divide-white/[0.08]">
+                {entitlementAudit.temporaryGrants.map((g) => (
+                  <div key={g.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+                    <div>
+                      <p className="font-semibold text-slate-950 dark:text-white">
+                        {g.organizationId} ·{' '}
+                        <span className="font-mono text-[#8B6D1B] dark:text-[#FFE26A]">
+                          {g.featureKey ?? 'seats_only'}
+                          {g.extraSeats ? ` (+${g.extraSeats} seats)` : ''}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                        {g.reason} · Expires {formatLocaleDateTime(g.expiresAt, locale)} ·{' '}
+                        {g.revokedAt ? 'Revoked' : 'Active'}
+                      </p>
+                    </div>
+                    {!g.revokedAt && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          const res = await revokeTemporaryEntitlement(g.id, {
+                            reason: 'Revoked by Platform Owner',
+                          });
+                          if (res) setEntitlementAudit(res.audit);
+                        }}
+                        className="min-h-[30px] rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 text-xs font-semibold text-rose-700 dark:text-rose-300"
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

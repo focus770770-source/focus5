@@ -10,6 +10,7 @@ interface BonusSettingsTabProps {
   employees: SanitizedUser[];
   copy: BonusCopyDictionary;
   canManageSettings: boolean;
+  canUseEnterpriseWorkflows: boolean;
   onRefresh: () => Promise<void>;
   onError: (msg: string) => void;
   onNotice: (msg: string) => void;
@@ -30,6 +31,7 @@ export function BonusSettingsTab({
   employees,
   copy,
   canManageSettings,
+  canUseEnterpriseWorkflows,
   onRefresh,
   onError,
   onNotice,
@@ -276,11 +278,15 @@ export function BonusSettingsTab({
             <label className="flex items-center gap-2.5">
               <input
                 type="checkbox"
-                checked={requireHrReview}
+                disabled={!canUseEnterpriseWorkflows}
+                checked={canUseEnterpriseWorkflows && requireHrReview}
                 onChange={(e) => setRequireHrReview(e.target.checked)}
                 className="h-4 w-4 accent-[#D4AF37]"
               />
-              <span>{copy.settings.requireHrReview}</span>
+              <span>
+                {copy.settings.requireHrReview}{' '}
+                {!canUseEnterpriseWorkflows ? '(Enterprise)' : ''}
+              </span>
             </label>
 
             <label className="flex items-center gap-2.5 opacity-80">
@@ -352,7 +358,7 @@ export function BonusSettingsTab({
               <span>{copy.settings.retentionDays}</span>
               <input
                 type="number"
-                min={90}
+                min={30}
                 max={3650}
                 value={retentionDays}
                 onChange={(e) => setRetentionDays(Number(e.target.value))}

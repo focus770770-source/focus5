@@ -875,7 +875,7 @@ export function AuthPortalModal({
                             : 'Enterprise';
                         return (
                           <option key={p.tier} value={p.tier}>
-                            {tierLabel} (${p.monthlyPriceUsd})
+                            {tierLabel} (${p.monthlyPriceUsd}/mo · {p.includedSeats} {locale === 'he' ? 'מושבים' : locale === 'ka' ? 'ადგილი' : 'seats'})
                           </option>
                         );
                       })}
@@ -904,9 +904,14 @@ export function AuthPortalModal({
                     <input
                       type="number"
                       min={1}
-                      max={5000}
+                      max={ownerPlanTier === 'starter' ? 25 : ownerPlanTier === 'growth' ? 100 : 10000}
                       value={ownerSeatLimit}
-                      onChange={(e) => setOwnerSeatLimit(e.target.value)}
+                      onChange={(e) => {
+                        const maxCap =
+                          ownerPlanTier === 'starter' ? 25 : ownerPlanTier === 'growth' ? 100 : 10000;
+                        const parsed = Math.max(1, Math.min(maxCap, Number(e.target.value) || 1));
+                        setOwnerSeatLimit(String(parsed));
+                      }}
                       className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 font-mono text-xs tabular-nums text-slate-950 dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
                     />
                   </div>

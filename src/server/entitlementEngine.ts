@@ -13,6 +13,7 @@ import type {
   OrganizationEntitlementSnapshot,
   OrganizationRecord,
   PlatformPlanConfigRecord,
+  SubscriptionPlanTier,
   TemporaryEntitlementGrantRecord,
   TenantSubscriptionRecord,
   UserAccountRecord,
@@ -88,7 +89,7 @@ export const OFFICIAL_PLAN_MATRIX: Record<OfficialPlanCode, OfficialPlanMatrixDe
     ],
     highlights: [
       'Up to 100 employee seats',
-      'Unlimited teams, departments & branches',
+      'Unlimited teams & departments',
       'Full analytics center + CSV & JSON exports',
       'Customized rewards catalog & monthly coin budgets',
       'Strict employee privacy & EN / HE RTL',
@@ -189,9 +190,9 @@ export const FEATURE_LABELS: Record<
     ka: 'ინგლისური და ებრაული RTL ლოკალიზაცია',
   },
   unlimited_teams_departments: {
-    en: 'Unlimited Teams, Departments & Branches',
-    he: 'צוותים, מחלקות וסניפים ללא הגבלה',
-    ka: 'შეუზღუდავი გუნდები, დეპარტამენტები და ფილიალები',
+    en: 'Unlimited Teams & Departments',
+    he: 'צוותים ומחלקות ללא הגבלה',
+    ka: 'შეუზღუდავი გუნდები და დეპარტამენტები',
   },
   full_analytics_center: {
     en: 'Full Analytics Center',

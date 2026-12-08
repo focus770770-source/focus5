@@ -17,12 +17,13 @@ import {
   Settings,
   Shield,
   ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
-import { BUSINESS_PLAN_CATALOG, useFocusApp } from '../../context/FocusAppContext';
+import { useFocusApp } from '../../context/FocusAppContext';
 import type { InvitationDetails } from '../../services/focusApiClient';
 import { APP_EXTENDED_COPY } from '../../i18n/appCopy';
 import { BONUS_COPY } from '../../i18n/bonusCopy';
@@ -42,6 +43,10 @@ import {
   DEFAULT_BUSINESS_ADMIN_PERMISSIONS,
   type AdminPermissionKey,
   type AppRole,
+  type ApprovalWorkflowConfigRecord,
+  type AuditLogRecord,
+  type DepartmentBudgetAllocationRecord,
+  type EnterpriseSlaConfigRecord,
   type InterruptionPolicyMode,
   type StructureUnitRecord,
   type SubscriptionBillingCycle,
@@ -84,6 +89,8 @@ export function AdminControlCenterView({
     orgInvitations,
     hasAdminPermission,
     hasGranularPermission,
+    hasEntitlement,
+    effectivePlanCatalog,
     busy,
     error,
     notice,
@@ -101,7 +108,15 @@ export function AdminControlCenterView({
     deleteStructure,
     resolveRedemption,
     adminUpdateOrganization,
+    updateBusinessSubscription,
     renewBusinessSubscriptionSelfService,
+    purchaseAdditionalSeats,
+    cancelScheduledPlanChange,
+    fetchAdminAuditLogs,
+    fetchEnterpriseGovernance,
+    upsertEnterpriseSla,
+    upsertDepartmentBudget,
+    upsertApprovalWorkflow,
     downloadReportExport,
   } = useFocusApp();
 
@@ -114,6 +129,27 @@ export function AdminControlCenterView({
   const [upgradeMethod, setUpgradeMethod] = useState<'card' | 'wire_transfer' | 'invoice_net30'>(
     'card'
   );
+
+  // Paid seat expansion & Enterprise governance state
+  const [extraSeatsQty, setExtraSeatsQty] = useState('25');
+  const [extraSeatsReason, setExtraSeatsReason] = useState('');
+  const [extraSeatsPaidConfirmed, setExtraSeatsPaidConfirmed] = useState(true);
+  const [slaConfig, setSlaConfig] = useState<EnterpriseSlaConfigRecord | null>(null);
+  const [slaResponseHours, setSlaResponseHours] = useState('4');
+  const [slaUptimePct, setSlaUptimePct] = useState('99.9');
+  const [slaChannel, setSlaChannel] = useState('Dedicated Slack & TAM');
+  const [slaEmail, setSlaEmail] = useState('');
+  const [deptBudgets, setDeptBudgets] = useState<DepartmentBudgetAllocationRecord[]>([]);
+  const [deptBudgetStructureId, setDeptBudgetStructureId] = useState('');
+  const [deptBudgetCoins, setDeptBudgetCoins] = useState('5000');
+  const [deptBudgetCashUsd, setDeptBudgetCashUsd] = useState('1000');
+  const [deptBudgetThresholdPct, setDeptBudgetThresholdPct] = useState('80');
+  const [approvalWorkflow, setApprovalWorkflow] = useState<ApprovalWorkflowConfigRecord | null>(null);
+  const [wfEnabled, setWfEnabled] = useState(true);
+  const [wfAutoApproveBelow, setWfAutoApproveBelow] = useState('150');
+  const [wfRequireManager, setWfRequireManager] = useState(true);
+  const [wfRequireOwnerAbove, setWfRequireOwnerAbove] = useState('1000');
+  const [liveAuditLogs, setLiveAuditLogs] = useState<AuditLogRecord[] | null>(null);
 
   const [tab, setTab] = useState<AdminTab>(() => mapRequestedTab(requestedAdminTab));
 
@@ -242,6 +278,52 @@ export function AdminControlCenterView({
     Boolean(delegation?.canPromoteToManager) ||
     Boolean(delegation?.canAssignPermissions);
   const hasAdminAccess = isFullOrgAdminRole || isScopedManager || hasDelegatedAdminPermissions;
+
+  const canUnlimitedTeams = hasEntitlement('unlimited_teams_departments');
+  const canMultiBranch = hasEntitlement('multi_branch_hierarchy');
+  const canExportCsvJson = hasEntitlement('csv_json_exports');
+  const canEnterpriseAuditLogs = hasEntitlement('enterprise_audit_logs');
+  const canSeatExpansion = hasEntitlement('enterprise_seat_expansion');
+  const canEnterpriseSla = hasEntitlement('enterprise_sla_config');
+  const canDeptBudgets = hasEntitlement('enterprise_department_budgets');
+  const canApprovalWorkflows = hasEntitlement('enterprise_approval_workflows');
+  const hasAnyEnterpriseGovernance = canEnterpriseSla || canDeptBudgets || canApprovalWorkflows;
+
+  useEffect(() => {
+    if (!workspace || !org) return;
+    if (tab === 'settings' && hasAnyEnterpriseGovernance && isFullOrgAdminRole) {
+      void fetchEnterpriseGovernance().then((gov) => {
+        if (!gov) return;
+        if (gov.slaConfig) {
+          setSlaConfig(gov.slaConfig);
+          setSlaResponseHours(String(gov.slaConfig.responseTargetHours));
+          setSlaUptimePct(String(gov.slaConfig.uptimeCommitmentPct));
+          setSlaChannel(gov.slaConfig.dedicatedSupportChannel);
+          setSlaEmail(gov.slaConfig.escalationEmail);
+        }
+        setDeptBudgets(gov.departmentBudgets);
+        if (!deptBudgetStructureId && workspace.structures.length > 0) {
+          setDeptBudgetStructureId(workspace.structures[0].id);
+        }
+        if (gov.approvalWorkflow) {
+          setApprovalWorkflow(gov.approvalWorkflow);
+          setWfEnabled(gov.approvalWorkflow.enabled);
+          setWfAutoApproveBelow(String(gov.approvalWorkflow.autoApproveBelowCoins ?? 150));
+          setWfRequireManager(gov.approvalWorkflow.requireManagerApproval !== false);
+          setWfRequireOwnerAbove(String(gov.approvalWorkflow.requireOwnerApprovalAboveCoins ?? 1000));
+        }
+      });
+    }
+  }, [tab, hasAnyEnterpriseGovernance, isFullOrgAdminRole, workspace?.organization.id]);
+
+  useEffect(() => {
+    if (!workspace || !org) return;
+    if (tab === 'audit' && canEnterpriseAuditLogs) {
+      void fetchAdminAuditLogs({ limit: 50 }).then((res) => {
+        if (res) setLiveAuditLogs(res.auditLogs);
+      });
+    }
+  }, [tab, canEnterpriseAuditLogs, workspace?.organization.id]);
 
   if (!workspace || !org) return null;
 
@@ -969,56 +1051,90 @@ export function AdminControlCenterView({
       {/* TAB 2: Teams & Department Structure */}
       {activeTab === 'teams' && (
         <div className="mt-5 space-y-5">
-          <form
-            onSubmit={handleCreateTeam}
-            className="luxury-card rounded-2xl p-5"
-          >
-            <h2 className="font-display text-base font-bold text-slate-950 dark:text-[#FFFFFF]">
-              {teamsCopy.createHeading}
-            </h2>
-            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
-              <input
-                type="text"
-                required
-                minLength={2}
-                value={newTeamName}
-                onChange={(e) => setNewTeamName(e.target.value)}
-                placeholder={teamsCopy.namePlaceholder}
-                className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-sm text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
-              />
-              <select
-                value={newTeamType}
-                onChange={(e) =>
-                  setNewTeamType(e.target.value as StructureUnitRecord['structureType'])
-                }
-                className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+          {(() => {
+            const teamLimitReached = !canUnlimitedTeams && workspace.structures.length >= 5;
+            return (
+              <form
+                onSubmit={handleCreateTeam}
+                className="luxury-card rounded-2xl p-5"
               >
-                <option value="team">{teamsCopy.typeTeam}</option>
-                <option value="department">{teamsCopy.typeDepartment}</option>
-                <option value="branch">{teamsCopy.typeBranch}</option>
-              </select>
-              <select
-                value={newTeamLeadId}
-                onChange={(e) => setNewTeamLeadId(e.target.value)}
-                className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
-              >
-                <option value="">{teamsCopy.noLead}</option>
-                {managerCandidates.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.displayName}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="submit"
-                disabled={busy}
-                className="btn-gold-luxury inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-4 text-xs"
-              >
-                <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{teamsCopy.createBtn}</span>
-              </button>
-            </div>
-          </form>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-bold text-slate-950 dark:text-[#FFFFFF]">
+                    {teamsCopy.createHeading}
+                  </h2>
+                  {!canUnlimitedTeams && (
+                    <span className="font-mono text-xs font-semibold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+                      {workspace.structures.length} / 5 {teamsCopy.typeTeam}
+                    </span>
+                  )}
+                </div>
+                {(!canUnlimitedTeams || !canMultiBranch) && (
+                  <p className="mt-1.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                    {!canUnlimitedTeams
+                      ? isHe
+                        ? 'חבילת Starter תומכת בעד 5 צוותים. מחלקות וצוותים ללא הגבלה זמינים החל מחבילת Growth.'
+                        : isKa
+                        ? 'Starter გეგმა იტევს მაქსიმუმ 5 გუნდს. შეუზღუდავი გუნდები და დეპარტამენტები ხელმისაწვდომია Growth-დან.'
+                        : 'Starter supports up to 5 teams. Upgrade to Growth for unlimited teams & departments, or Enterprise for multi-branch hierarchy.'
+                      : isHe
+                      ? 'ניהול סניפים מרובים זמין בחבילת Enterprise.'
+                      : isKa
+                      ? 'მრავალფილიალიანი იერარქია ხელმისაწვდომია Enterprise გეგმაში.'
+                      : 'Multi-branch hierarchy is available on the Enterprise plan.'}
+                  </p>
+                )}
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    disabled={teamLimitReached}
+                    value={newTeamName}
+                    onChange={(e) => setNewTeamName(e.target.value)}
+                    placeholder={teamsCopy.namePlaceholder}
+                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-sm text-slate-950 outline-none focus:border-[#F5C518] disabled:opacity-50 dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                  />
+                  <select
+                    value={newTeamType}
+                    disabled={teamLimitReached}
+                    onChange={(e) =>
+                      setNewTeamType(e.target.value as StructureUnitRecord['structureType'])
+                    }
+                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] disabled:opacity-50 dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                  >
+                    <option value="team">{teamsCopy.typeTeam}</option>
+                    <option value="department" disabled={!canUnlimitedTeams}>
+                      {teamsCopy.typeDepartment} {!canUnlimitedTeams ? '(Growth+)' : ''}
+                    </option>
+                    <option value="branch" disabled={!canMultiBranch}>
+                      {teamsCopy.typeBranch} {!canMultiBranch ? '(Enterprise)' : ''}
+                    </option>
+                  </select>
+                  <select
+                    value={newTeamLeadId}
+                    disabled={teamLimitReached}
+                    onChange={(e) => setNewTeamLeadId(e.target.value)}
+                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] disabled:opacity-50 dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                  >
+                    <option value="">{teamsCopy.noLead}</option>
+                    {managerCandidates.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.displayName}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={busy || teamLimitReached}
+                    className="btn-gold-luxury inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-4 text-xs disabled:opacity-50"
+                  >
+                    <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{teamsCopy.createBtn}</span>
+                  </button>
+                </div>
+              </form>
+            );
+          })()}
 
           <div className="luxury-card rounded-2xl p-5">
             {workspace.structures.length === 0 ? (
@@ -1585,98 +1701,485 @@ export function AdminControlCenterView({
               </div>
             </div>
 
-            {isOwnerOrPlatform && (
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  await renewBusinessSubscriptionSelfService({
-                    planTier: upgradeTier,
-                    billingCycle: upgradeCycle,
-                    seatLimit: Math.max(5, Number(upgradeSeats) || 100),
-                    paymentMethod: upgradeMethod,
-                    autoRenew: true,
-                  });
-                }}
-                className="mt-5 border-t border-[#E2DED5] pt-5 dark:border-white/[0.08]"
-              >
-                <div className="flex items-center gap-2">
-                  <CreditCard className="h-4 w-4 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
-                  <h3 className="font-display text-sm font-bold text-slate-950 dark:text-[#FFFFFF]">
-                    {subscriptionSummary?.isTrial
-                      ? ent.trialBanner.upgradePlanBtn
-                      : isHe
-                      ? 'עדכון או חידוש תוכנית החברה'
+            {subscriptionSummary?.scheduledPlanChange && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs">
+                <div>
+                  <p className="font-bold text-amber-800 dark:text-[#FFE26A]">
+                    {isHe
+                      ? `שינוי תוכנית מתוזמן: ${subscriptionSummary.scheduledPlanChange.targetPlanTier}`
                       : isKa
-                      ? 'კომპანიის გამოწერის განახლება'
-                      : 'Upgrade or Renew Company Subscription'}
-                  </h3>
+                      ? `დაგეგმილი გეგმის ცვლილება: ${subscriptionSummary.scheduledPlanChange.targetPlanTier}`
+                      : `Scheduled Plan Downgrade: ${subscriptionSummary.scheduledPlanChange.targetPlanTier} (${subscriptionSummary.scheduledPlanChange.targetSeatLimit} seats)`}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-700 dark:text-[#D4D4D4]">
+                    {isHe ? 'תאריך כניסה לתוקף:' : isKa ? 'ამოქმედების თარიღი:' : 'Effective on renewal:'}{' '}
+                    <span className="font-mono">
+                      {formatLocaleDateTime(subscriptionSummary.scheduledPlanChange.effectiveAt, locale)}
+                    </span>
+                  </p>
                 </div>
-                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                  <select
-                    aria-label={ent.entryPortal.planLabel}
-                    value={upgradeTier}
-                    onChange={(e) => {
-                      const nextTier = e.target.value as SubscriptionPlanTier;
-                      setUpgradeTier(nextTier);
-                      const matched = BUSINESS_PLAN_CATALOG.find((p) => p.tier === nextTier);
-                      if (matched) setUpgradeSeats(String(matched.includedSeats));
-                    }}
-                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
-                  >
-                    {BUSINESS_PLAN_CATALOG.map((p) => (
-                      <option key={p.tier} value={p.tier}>
-                        {p.name} (${p.monthlyPriceUsd} {ext.admin.perMonthShort})
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label={ent.entryPortal.billingCycleLabel}
-                    value={upgradeCycle}
-                    onChange={(e) => setUpgradeCycle(e.target.value as SubscriptionBillingCycle)}
-                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
-                  >
-                    <option value="monthly">{ent.entryPortal.cycleMonthly}</option>
-                    <option value="quarterly">{ent.entryPortal.cycleQuarterly}</option>
-                    <option value="annual">{ent.entryPortal.cycleAnnual}</option>
-                  </select>
-                  <input
-                    type="number"
-                    min={5}
-                    max={10000}
-                    aria-label={ent.entryPortal.seatLimitLabel}
-                    value={upgradeSeats}
-                    onChange={(e) => setUpgradeSeats(e.target.value)}
-                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 font-mono text-xs tabular-nums text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
-                  />
-                  <select
-                    aria-label={ext.subscriptions.paymentMethodLabel}
-                    value={upgradeMethod}
-                    onChange={(e) =>
-                      setUpgradeMethod(e.target.value as 'card' | 'wire_transfer' | 'invoice_net30')
-                    }
-                    className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
-                  >
-                    <option value="card">{ext.subscriptions.methodCard}</option>
-                    <option value="wire_transfer">{ext.subscriptions.methodWire}</option>
-                    <option value="invoice_net30">{ext.subscriptions.methodInvoice}</option>
-                  </select>
+                {isOwnerOrPlatform && (
                   <button
-                    type="submit"
+                    type="button"
                     disabled={busy}
-                    className="btn-gold-luxury min-h-[40px] rounded-xl px-4 text-xs font-bold disabled:opacity-50"
+                    onClick={() => void cancelScheduledPlanChange()}
+                    className="min-h-[34px] rounded-lg border border-amber-600/40 bg-white px-3 text-xs font-semibold text-amber-900 hover:bg-amber-50 dark:bg-[#141414] dark:text-[#FFE26A]"
                   >
-                    {subscriptionSummary?.isTrial
-                      ? ent.trialBanner.upgradePlanBtn
-                      : isHe
-                      ? 'הפעלת תוכנית'
+                    {isHe
+                      ? 'ביטול שינוי מתוזמן'
                       : isKa
-                      ? 'გეგმის გააქტიურება'
-                      : 'Activate Plan'}
+                      ? 'დაგეგმილი ცვლილების გაუქმება'
+                      : 'Cancel Scheduled Downgrade'}
                   </button>
+                )}
+              </div>
+            )}
+
+            {isOwnerOrPlatform && (
+              <>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const tierCap = upgradeTier === 'starter' ? 25 : upgradeTier === 'growth' ? 100 : 10000;
+                    const boundedSeats = Math.min(tierCap, Math.max(5, Number(upgradeSeats) || tierCap));
+                    const planRank: Record<SubscriptionPlanTier, number> = {
+                      starter: 1,
+                      growth: 2,
+                      enterprise: 3,
+                      custom: 3,
+                      institutional: 3,
+                    };
+                    const isMidCycleDowngrade =
+                      Boolean(subscriptionSummary) &&
+                      !subscriptionSummary?.isTrial &&
+                      subscriptionSummary?.status === 'active' &&
+                      (planRank[upgradeTier] ?? 2) <
+                        (planRank[subscriptionSummary?.planTier ?? 'growth'] ?? 2);
+                    if (isMidCycleDowngrade) {
+                      await updateBusinessSubscription({
+                        planTier: upgradeTier,
+                        billingCycle: upgradeCycle,
+                        seatLimit: boundedSeats,
+                        autoRenew: true,
+                      });
+                    } else {
+                      await renewBusinessSubscriptionSelfService({
+                        planTier: upgradeTier,
+                        billingCycle: upgradeCycle,
+                        seatLimit: boundedSeats,
+                        paymentMethod: upgradeMethod,
+                        autoRenew: true,
+                      });
+                    }
+                  }}
+                  className="mt-5 border-t border-[#E2DED5] pt-5 dark:border-white/[0.08]"
+                >
+                  <div className="flex items-center gap-2">
+                    <CreditCard className="h-4 w-4 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
+                    <h3 className="font-display text-sm font-bold text-slate-950 dark:text-[#FFFFFF]">
+                      {subscriptionSummary?.isTrial
+                        ? ent.trialBanner.upgradePlanBtn
+                        : isHe
+                        ? 'עדכון או חידוש תוכנית החברה'
+                        : isKa
+                        ? 'კომპანიის გამოწერის განახლება'
+                        : 'Upgrade or Renew Company Subscription'}
+                    </h3>
+                  </div>
+                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <select
+                      aria-label={ent.entryPortal.planLabel}
+                      value={upgradeTier}
+                      onChange={(e) => {
+                        const nextTier = e.target.value as SubscriptionPlanTier;
+                        setUpgradeTier(nextTier);
+                        const matched = effectivePlanCatalog.find((p) => p.tier === nextTier);
+                        if (matched) setUpgradeSeats(String(matched.includedSeats));
+                      }}
+                      className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    >
+                      {effectivePlanCatalog.map((p) => (
+                        <option key={p.tier} value={p.tier}>
+                          {p.name} (${p.monthlyPriceUsd} {ext.admin.perMonthShort})
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={ent.entryPortal.billingCycleLabel}
+                      value={upgradeCycle}
+                      onChange={(e) => setUpgradeCycle(e.target.value as SubscriptionBillingCycle)}
+                      className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    >
+                      <option value="monthly">{ent.entryPortal.cycleMonthly}</option>
+                      <option value="quarterly">{ent.entryPortal.cycleQuarterly}</option>
+                      <option value="annual">{ent.entryPortal.cycleAnnual}</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={5}
+                      max={upgradeTier === 'starter' ? 25 : upgradeTier === 'growth' ? 100 : 10000}
+                      aria-label={ent.entryPortal.seatLimitLabel}
+                      value={upgradeSeats}
+                      onChange={(e) => setUpgradeSeats(e.target.value)}
+                      className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 font-mono text-xs tabular-nums text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    />
+                    <select
+                      aria-label={ext.subscriptions.paymentMethodLabel}
+                      value={upgradeMethod}
+                      onChange={(e) =>
+                        setUpgradeMethod(e.target.value as 'card' | 'wire_transfer' | 'invoice_net30')
+                      }
+                      className="min-h-[40px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    >
+                      <option value="card">{ext.subscriptions.methodCard}</option>
+                      <option value="wire_transfer">{ext.subscriptions.methodWire}</option>
+                      <option value="invoice_net30">{ext.subscriptions.methodInvoice}</option>
+                    </select>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="btn-gold-luxury min-h-[40px] rounded-xl px-4 text-xs font-bold disabled:opacity-50"
+                    >
+                      {subscriptionSummary?.isTrial
+                        ? ent.trialBanner.upgradePlanBtn
+                        : isHe
+                        ? 'הפעלת תוכנית'
+                        : isKa
+                        ? 'გეგმის გააქტიურება'
+                        : 'Activate Plan'}
+                    </button>
+                  </div>
+                </form>
+
+                {/* Enterprise Paid Seat Expansion */}
+                <div className="mt-5 border-t border-[#E2DED5] pt-5 dark:border-white/[0.08]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-bold text-slate-950 dark:text-[#FFFFFF]">
+                      {isHe
+                        ? 'הרחבת מושבים בתשלום (Enterprise)'
+                        : isKa
+                        ? 'დამატებითი ადგილების შეძენა (Enterprise)'
+                        : 'Enterprise Paid Seat Expansion ($4/seat/mo)'}
+                    </h3>
+                    {!canSeatExpansion && (
+                      <span className="text-[11px] font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+                        Enterprise Only
+                      </span>
+                    )}
+                  </div>
+                  {canSeatExpansion ? (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const qty = Math.max(1, Number(extraSeatsQty) || 1);
+                        await purchaseAdditionalSeats({
+                          additionalSeats: qty,
+                          reason: extraSeatsReason.trim() || undefined,
+                          paymentConfirmed: extraSeatsPaidConfirmed,
+                        });
+                        setExtraSeatsReason('');
+                      }}
+                      className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4"
+                    >
+                      <input
+                        type="number"
+                        min={1}
+                        max={5000}
+                        value={extraSeatsQty}
+                        onChange={(e) => setExtraSeatsQty(e.target.value)}
+                        aria-label="Additional Seats"
+                        className="min-h-[38px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 font-mono text-xs text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                      />
+                      <input
+                        type="text"
+                        value={extraSeatsReason}
+                        onChange={(e) => setExtraSeatsReason(e.target.value)}
+                        placeholder={isHe ? 'הערה / מחלקה' : isKa ? 'შენიშვნა' : 'Department / note (optional)'}
+                        className="min-h-[38px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                      />
+                      <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-[#D4D4D4]">
+                        <input
+                          type="checkbox"
+                          checked={extraSeatsPaidConfirmed}
+                          onChange={(e) => setExtraSeatsPaidConfirmed(e.target.checked)}
+                          className="h-4 w-4 accent-[#F5C518]"
+                        />
+                        <span>
+                          {isHe
+                            ? `אישור תשלום (${formatMoney((Number(extraSeatsQty) || 0) * 4)}/חודש)`
+                            : `Confirm +${formatMoney((Number(extraSeatsQty) || 0) * 4)}/mo`}
+                        </span>
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={busy || !extraSeatsPaidConfirmed}
+                        className="btn-gold-luxury min-h-[38px] rounded-xl px-4 text-xs font-bold disabled:opacity-50"
+                      >
+                        {isHe ? 'רכישת מושבים' : isKa ? 'ადგილების დამატება' : 'Add Paid Seats'}
+                      </button>
+                    </form>
+                  ) : (
+                    <p className="mt-1.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                      {isHe
+                        ? 'Starter מוגבל ל-25 מושבים ו-Growth ל-100 מושבים. הרחבת מושבים דינמית זמינה ב-Enterprise בלבד.'
+                        : isKa
+                        ? 'Starter შეზღუდულია 25, ხოლო Growth 100 ადგილამდე. ადგილების გაფართოება ხელმისაწვდომია Enterprise-ში.'
+                        : 'Starter (max 25 seats) and Growth (max 100 seats) have fixed seat ceilings. Upgrade to Enterprise for paid seat expansion.'}
+                    </p>
+                  )}
                 </div>
-              </form>
+              </>
             )}
           </section>
+
+          {/* Enterprise Governance Controls (SLA, Department Budgets, Approval Workflows) */}
+          {isFullOrgAdminRole && (
+            <section className="luxury-card rounded-2xl p-5 sm:p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
+                  <h2 className="font-display text-base font-bold text-slate-950 dark:text-[#FFFFFF]">
+                    {isHe
+                      ? 'ממשל ארגוני מתקדם (Enterprise Governance)'
+                      : isKa
+                      ? 'Enterprise მმართველობა და SLA'
+                      : 'Enterprise Governance (SLA, Department Budgets & Approvals)'}
+                  </h2>
+                </div>
+                {!hasAnyEnterpriseGovernance && (
+                  <span className="rounded-lg border border-[#F5C518]/40 bg-[#F5C518]/10 px-2.5 py-0.5 text-[11px] font-bold text-[#8B6D1B] dark:text-[#FFE26A]">
+                    Enterprise Plan
+                  </span>
+                )}
+              </div>
+
+              {!hasAnyEnterpriseGovernance ? (
+                <p className="text-xs text-slate-500 dark:text-[#A3A3A3]">
+                  {isHe
+                    ? 'הגדרות SLA ייעודיות, תקציבי מחלקות ותהליכי אישור תגמולים זמינים למנויי Enterprise בלבד.'
+                    : isKa
+                    ? 'SLA კონფიგურაცია, დეპარტამენტის ბიუჯეტები და დამტკიცების ციკლები ხელმისაწვდომია Enterprise გეგმაში.'
+                    : 'Custom Enterprise SLA commitments, department coin/cash sub-budgets, and multi-stage reward approval workflows require an active Enterprise subscription.'}
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+                  {/* Enterprise SLA Form */}
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const res = await upsertEnterpriseSla({
+                        responseTargetHours: Number(slaResponseHours) || 4,
+                        uptimeCommitmentPct: Number(slaUptimePct) || 99.9,
+                        dedicatedSupportChannel: slaChannel.trim() || 'Dedicated Support',
+                        escalationEmail: slaEmail.trim() || workspace.currentUser.email,
+                      });
+                      if (res) setSlaConfig(res.slaConfig);
+                    }}
+                    className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2] p-4 space-y-3 dark:border-white/[0.08] dark:bg-[#0A0A0A]"
+                  >
+                    <h3 className="font-display text-xs font-bold text-[#8B6D1B] dark:text-[#FFE26A]">
+                      Enterprise SLA {slaConfig ? '✓' : ''}
+                    </h3>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">Response (hrs)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={72}
+                          disabled={!canEnterpriseSla}
+                          value={slaResponseHours}
+                          onChange={(e) => setSlaResponseHours(e.target.value)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">Uptime %</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={95}
+                          max={100}
+                          disabled={!canEnterpriseSla}
+                          value={slaUptimePct}
+                          onChange={(e) => setSlaUptimePct(e.target.value)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                        />
+                      </label>
+                    </div>
+                    <input
+                      type="text"
+                      disabled={!canEnterpriseSla}
+                      value={slaChannel}
+                      onChange={(e) => setSlaChannel(e.target.value)}
+                      placeholder="Support channel"
+                      className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                    />
+                    <input
+                      type="email"
+                      dir="ltr"
+                      disabled={!canEnterpriseSla}
+                      value={slaEmail}
+                      onChange={(e) => setSlaEmail(e.target.value)}
+                      placeholder="escalation@company.com"
+                      className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busy || !canEnterpriseSla}
+                      className="btn-gold-luxury min-h-[34px] w-full rounded-lg text-xs disabled:opacity-50"
+                    >
+                      Save SLA
+                    </button>
+                  </form>
+
+                  {/* Department Budget Allocation Form */}
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!deptBudgetStructureId) return;
+                      const res = await upsertDepartmentBudget({
+                        structureId: deptBudgetStructureId,
+                        monthlyCoinBudget: Number(deptBudgetCoins) || 0,
+                        monthlyCashBudgetUsd: Number(deptBudgetCashUsd) || 0,
+                        alertThresholdPct: Number(deptBudgetThresholdPct) || 80,
+                      });
+                      if (res) setDeptBudgets(res.departmentBudgets);
+                    }}
+                    className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2] p-4 space-y-3 dark:border-white/[0.08] dark:bg-[#0A0A0A]"
+                  >
+                    <h3 className="font-display text-xs font-bold text-[#8B6D1B] dark:text-[#FFE26A]">
+                      Department Budgets ({deptBudgets.length})
+                    </h3>
+                    <select
+                      disabled={!canDeptBudgets}
+                      value={deptBudgetStructureId}
+                      onChange={(e) => setDeptBudgetStructureId(e.target.value)}
+                      className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                    >
+                      <option value="">Select unit...</option>
+                      {workspace.structures.map((unit) => (
+                        <option key={unit.id} value={unit.id}>
+                          {localizeStructureName(unit, locale)}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">Monthly Coins</span>
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!canDeptBudgets}
+                          value={deptBudgetCoins}
+                          onChange={(e) => setDeptBudgetCoins(e.target.value)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">Cash USD</span>
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!canDeptBudgets}
+                          value={deptBudgetCashUsd}
+                          onChange={(e) => setDeptBudgetCashUsd(e.target.value)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                        />
+                      </label>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      disabled={!canDeptBudgets}
+                      value={deptBudgetThresholdPct}
+                      onChange={(e) => setDeptBudgetThresholdPct(e.target.value)}
+                      placeholder="Alert %"
+                      className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busy || !canDeptBudgets || !deptBudgetStructureId}
+                      className="btn-gold-luxury min-h-[34px] w-full rounded-lg text-xs disabled:opacity-50"
+                    >
+                      Save Dept Budget
+                    </button>
+                  </form>
+
+                  {/* Reward Approval Workflow Form */}
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const res = await upsertApprovalWorkflow({
+                        enabled: wfEnabled,
+                        autoApproveBelowCoins: Number(wfAutoApproveBelow) || 0,
+                        requireManagerApproval: wfRequireManager,
+                        requireOwnerApprovalAboveCoins: Number(wfRequireOwnerAbove) || 1000,
+                      });
+                      if (res) setApprovalWorkflow(res.approvalWorkflow);
+                    }}
+                    className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2] p-4 space-y-3 dark:border-white/[0.08] dark:bg-[#0A0A0A]"
+                  >
+                    <h3 className="font-display text-xs font-bold text-[#8B6D1B] dark:text-[#FFE26A]">
+                      Approval Workflow {approvalWorkflow ? '✓' : ''}
+                    </h3>
+                    <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-[#D4D4D4]">
+                      <input
+                        type="checkbox"
+                        disabled={!canApprovalWorkflows}
+                        checked={wfEnabled}
+                        onChange={(e) => setWfEnabled(e.target.checked)}
+                        className="h-4 w-4 accent-[#F5C518]"
+                      />
+                      <span>Enable Multi-Stage Approval</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-[#D4D4D4]">
+                      <input
+                        type="checkbox"
+                        disabled={!canApprovalWorkflows}
+                        checked={wfRequireManager}
+                        onChange={(e) => setWfRequireManager(e.target.checked)}
+                        className="h-4 w-4 accent-[#F5C518]"
+                      />
+                      <span>Require Manager Sign-Off</span>
+                    </label>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">Auto &lt; Coins</span>
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!canApprovalWorkflows}
+                          value={wfAutoApproveBelow}
+                          onChange={(e) => setWfAutoApproveBelow(e.target.value)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">Owner &gt; Coins</span>
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!canApprovalWorkflows}
+                          value={wfRequireOwnerAbove}
+                          onChange={(e) => setWfRequireOwnerAbove(e.target.value)}
+                          className="min-h-[34px] w-full rounded-lg border border-[#E2DED5] bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#141414] dark:text-white"
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={busy || !canApprovalWorkflows}
+                      className="btn-gold-luxury min-h-[34px] w-full rounded-lg text-xs disabled:opacity-50"
+                    >
+                      Save Workflow
+                    </button>
+                  </form>
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Commercial Readiness Inventory */}
           <section className="luxury-card rounded-2xl p-5 sm:p-6">
@@ -1763,18 +2266,33 @@ export function AdminControlCenterView({
               {ext.admin.auditHeading}
             </h2>
             <div className="flex flex-wrap gap-2">
+              {canEnterpriseAuditLogs && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    const res = await fetchAdminAuditLogs({ limit: 50 });
+                    if (res) setLiveAuditLogs(res.auditLogs);
+                  }}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#E2DED5] px-3 text-xs font-semibold text-slate-800 hover:bg-[#F7F6F2] dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
+                >
+                  <span>{isHe ? 'רענון' : isKa ? 'განახლება' : 'Refresh'}</span>
+                </button>
+              )}
               <button
                 type="button"
+                disabled={!canExportCsvJson || busy}
                 onClick={() => void downloadReportExport('csv')}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#E2DED5] px-3 text-xs font-semibold text-slate-800 hover:bg-[#F7F6F2] dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#E2DED5] px-3 text-xs font-semibold text-slate-800 hover:bg-[#F7F6F2] disabled:opacity-45 dark:border-white/[0.12] dark:text-[#A3A3A3] dark:hover:bg-white/[0.06] dark:hover:text-[#FFFFFF]"
               >
                 <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{ext.admin.exportCsv}</span>
               </button>
               <button
                 type="button"
+                disabled={!canExportCsvJson || busy}
                 onClick={() => void downloadReportExport('json')}
-                className="btn-gold-luxury inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs"
+                className="btn-gold-luxury inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs disabled:opacity-45"
               >
                 <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{ext.admin.exportJson}</span>
@@ -1782,7 +2300,35 @@ export function AdminControlCenterView({
             </div>
           </div>
 
-          {workspace.auditLogs.length === 0 ? (
+          {!canExportCsvJson && (
+            <p className="text-xs text-slate-500 dark:text-[#A3A3A3]">
+              {isHe
+                ? 'ייצוא CSV ו-JSON זמין החל מחבילת Growth.'
+                : isKa
+                ? 'CSV და JSON ექსპორტი ხელმისაწვდომია Growth გეგმიდან.'
+                : 'CSV and JSON report exports are available starting on the Growth plan.'}
+            </p>
+          )}
+
+          {!canEnterpriseAuditLogs ? (
+            <div className="rounded-xl border border-[#F5C518]/30 bg-[#F5C518]/5 py-8 text-center px-4">
+              <Lock className="mx-auto h-7 w-7 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
+              <p className="mt-2 text-sm font-bold text-slate-950 dark:text-[#FFFFFF]">
+                {isHe
+                  ? 'יומני ביקורת (Audit Logs) שמורים למנויי Enterprise'
+                  : isKa
+                  ? 'აუდიტის ჟურნალი ხელმისაწვდომია Enterprise გეგმაში'
+                  : 'Organization Audit Logs require the Enterprise plan'}
+              </p>
+              <p className="mt-1 text-xs text-slate-600 dark:text-[#A3A3A3]">
+                {isHe
+                  ? 'שדרג ל-Enterprise כדי לצפות בהיסטוריית ביקורת אבטחה ופעולות ארגוניות.'
+                  : isKa
+                  ? 'განაახლეთ Enterprise-ზე უსაფრთხოების და ადმინისტრაციული მოქმედებების სრული ჟურნალისთვის.'
+                  : 'Upgrade to Enterprise to access full security and administrative audit logs.'}
+              </p>
+            </div>
+          ) : (liveAuditLogs ?? workspace.auditLogs).length === 0 ? (
             <div className="py-8 text-center">
               <Shield className="mx-auto h-8 w-8 text-slate-300 dark:text-[#A3A3A3]/40" aria-hidden="true" />
               <p className="mt-2.5 text-sm font-medium text-slate-500 dark:text-[#A3A3A3]">
@@ -1791,7 +2337,7 @@ export function AdminControlCenterView({
             </div>
           ) : (
             <ul className="divide-y divide-[#E2DED5] dark:divide-white/[0.08]">
-              {workspace.auditLogs.map((log) => {
+              {(liveAuditLogs ?? workspace.auditLogs).map((log) => {
                 const localAudit = localizeAuditLog(log, locale);
                 return (
                   <li

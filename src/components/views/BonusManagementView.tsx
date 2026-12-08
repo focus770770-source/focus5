@@ -38,9 +38,16 @@ function currentYearMonth(): string {
 }
 
 export function BonusManagementView() {
-  const { workspace } = useFocusApp();
+  const { workspace, hasEntitlement } = useFocusApp();
   const { locale } = useI18n();
   const copy = BONUS_COPY[locale];
+
+  const canManageMonthlyBudgets = hasEntitlement('monthly_coin_budgets');
+  const canUseDepartmentBudgets = hasEntitlement('enterprise_department_budgets');
+  const canExportCsvJson = hasEntitlement('csv_json_exports');
+  const canViewFullReports = hasEntitlement('full_analytics_center');
+  const canViewAuditLogs = hasEntitlement('enterprise_audit_logs');
+  const canUseEnterpriseWorkflows = hasEntitlement('enterprise_approval_workflows');
 
   const [activeTab, setActiveTab] = useState<BonusSectionTab>('dashboard');
   const [periodMonth, setPeriodMonth] = useState<string>(currentYearMonth);
@@ -267,6 +274,8 @@ export function BonusManagementView() {
               copy={copy}
               locale={locale}
               canManageBudgets={canManageBudgets}
+              canManageMonthlyBudgets={canManageMonthlyBudgets}
+              canUseDepartmentBudgets={canUseDepartmentBudgets}
               onRefresh={handleRefreshAll}
               onError={handleError}
               onNotice={handleNotice}
@@ -305,6 +314,7 @@ export function BonusManagementView() {
               copy={copy}
               locale={locale}
               canDistribute={canDistribute}
+              canExportCsvJson={canExportCsvJson}
               onRefresh={handleRefreshAll}
               onError={handleError}
               onNotice={handleNotice}
@@ -329,6 +339,9 @@ export function BonusManagementView() {
               structures={structures}
               copy={copy}
               locale={locale}
+              canViewFullReports={canViewFullReports}
+              canExportCsvJson={canExportCsvJson}
+              canViewAuditLogs={canViewAuditLogs}
               onError={handleError}
               onNotice={handleNotice}
             />
@@ -339,6 +352,7 @@ export function BonusManagementView() {
               employees={employees}
               copy={copy}
               canManageSettings={canManageSettings}
+              canUseEnterpriseWorkflows={canUseEnterpriseWorkflows}
               onRefresh={handleRefreshAll}
               onError={handleError}
               onNotice={handleNotice}

@@ -96,6 +96,7 @@ export function SubscriptionManagementView() {
     workspace,
     busy,
     formatMoney,
+    effectivePlanCatalog,
     fetchSubscriptionDashboard,
     createBusinessSubscription,
     runSubscriptionExpirationChecks,
@@ -123,8 +124,8 @@ export function SubscriptionManagementView() {
   const [editPlanName, setEditPlanName] = useState('');
   const [editPlanTier, setEditPlanTier] = useState<SubscriptionPlanTier>('enterprise');
   const [editCycle, setEditCycle] = useState<SubscriptionBillingCycle>('monthly');
-  const [editMonthlyPrice, setEditMonthlyPrice] = useState('490');
-  const [editSeatLimit, setEditSeatLimit] = useState('250');
+  const [editMonthlyPrice, setEditMonthlyPrice] = useState('899');
+  const [editSeatLimit, setEditSeatLimit] = useState('350');
 
   // Lifecycle Settings Form (inside Inspector)
   const [ruleBlockUnpaid, setRuleBlockUnpaid] = useState(true);
@@ -150,8 +151,8 @@ export function SubscriptionManagementView() {
   const [cPlanName, setCPlanName] = useState('FOCUS Rewards Enterprise');
   const [cPlanTier, setCPlanTier] = useState<SubscriptionPlanTier>('enterprise');
   const [cCycle, setCCycle] = useState<SubscriptionBillingCycle>('annual');
-  const [cMonthlyPrice, setCMonthlyPrice] = useState('450');
-  const [cSeatLimit, setCSeatLimit] = useState('150');
+  const [cMonthlyPrice, setCMonthlyPrice] = useState('899');
+  const [cSeatLimit, setCSeatLimit] = useState('350');
   const [cStartDate, setCStartDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [cEndDate, setCEndDate] = useState(() =>
     addMonthsIsoDate(new Date().toISOString().slice(0, 10), 'annual')
@@ -171,8 +172,8 @@ export function SubscriptionManagementView() {
   const [rPlanName, setRPlanName] = useState('');
   const [rPlanTier, setRPlanTier] = useState<SubscriptionPlanTier>('enterprise');
   const [rCycle, setRCycle] = useState<SubscriptionBillingCycle>('annual');
-  const [rMonthlyPrice, setRMonthlyPrice] = useState('450');
-  const [rSeatLimit, setRSeatLimit] = useState('250');
+  const [rMonthlyPrice, setRMonthlyPrice] = useState('899');
+  const [rSeatLimit, setRSeatLimit] = useState('350');
   const [rPaymentConfirmed, setRPaymentConfirmed] = useState(true);
   const [rPaymentMethod, setRPaymentMethod] = useState<
     'card' | 'wire_transfer' | 'invoice_net30' | 'manual_entry'
@@ -960,6 +961,32 @@ export function SubscriptionManagementView() {
                   onChange={(e) => setCPhone(e.target.value)}
                   className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-sm text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-[#A3A3A3]">
+                  {ent.entryPortal.planLabel}
+                </label>
+                <select
+                  value={cPlanTier}
+                  onChange={(e) => {
+                    const nextTier = e.target.value as SubscriptionPlanTier;
+                    setCPlanTier(nextTier);
+                    const matched = effectivePlanCatalog.find((p) => p.tier === nextTier);
+                    if (matched) {
+                      setCPlanName(`FOCUS Rewards ${matched.name}`);
+                      setCMonthlyPrice(String(matched.monthlyPriceUsd));
+                      setCSeatLimit(String(matched.includedSeats));
+                    }
+                  }}
+                  className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-sm text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                >
+                  {effectivePlanCatalog.map((p) => (
+                    <option key={p.tier} value={p.tier}>
+                      {p.name} (${p.monthlyPriceUsd}/mo · {p.includedSeats} seats)
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>

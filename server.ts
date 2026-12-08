@@ -1446,6 +1446,64 @@ export function createFocusApp(
     }
   });
 
+  app.get('/api/admin/audit-logs', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const offset = typeof req.query.offset === 'string' ? Number(req.query.offset) : undefined;
+      const targetOrgId =
+        typeof req.query.targetOrgId === 'string'
+          ? req.query.targetOrgId
+          : typeof req.query.orgId === 'string'
+          ? req.query.orgId
+          : undefined;
+      res.json(service.getAdminAuditLogs(req.auth!.userId, { limit, offset, targetOrgId }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Enterprise Governance & Controls (SLA, Department Budgets, Approval Workflows)
+  app.get('/api/enterprise/governance', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const targetOrgId =
+        typeof req.query.targetOrgId === 'string'
+          ? req.query.targetOrgId
+          : typeof req.query.orgId === 'string'
+          ? req.query.orgId
+          : undefined;
+      res.json(service.getEnterpriseGovernance(req.auth!.userId, targetOrgId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/enterprise/sla', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.upsertEnterpriseSla(req.auth!.userId, req.body ?? {});
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/enterprise/department-budgets', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.upsertDepartmentBudget(req.auth!.userId, req.body ?? {});
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/enterprise/approval-workflows', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.upsertApprovalWorkflow(req.auth!.userId, req.body ?? {});
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Main Company Owner (platform:platform_admin) Subscription Management APIs
   app.get('/api/owner/subscriptions', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
     try {
@@ -1804,6 +1862,45 @@ export function createFocusApp(
     }
   });
 
+  app.get('/api/platform/entitlements/audit', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      res.json(service.getPlatformEntitlementAudit(req.auth!.userId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/platform/entitlement-grants', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.grantTemporaryEntitlement(
+        req.auth!.userId,
+        req.body ?? {},
+        req.auth!.sid
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post(
+    '/api/platform/entitlement-grants/:grantId/revoke',
+    requireAuth,
+    async (req: AuthedRequest, res: Response, next: NextFunction) => {
+      try {
+        const result = await service.revokeTemporaryEntitlement(
+          req.auth!.userId,
+          String(req.params.grantId),
+          req.body ?? {},
+          req.auth!.sid
+        );
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   // Business Admin Self-Service Subscription Management (scoped to organization)
   app.get(
     '/api/business/subscription',
@@ -1859,6 +1956,37 @@ export function createFocusApp(
           req.auth!.userId,
           req.body ?? {}
         );
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/business/subscription/seats',
+    requireAuth,
+    async (req: AuthedRequest, res: Response, next: NextFunction) => {
+      try {
+        const result = await service.purchaseAdditionalSeats(
+          req.auth!.userId,
+          req.body ?? {}
+        );
+        res.status(201).json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/business/subscription/scheduled-change/cancel',
+    requireAuth,
+    async (req: AuthedRequest, res: Response, next: NextFunction) => {
+      try {
+        const targetOrgId =
+          typeof req.body?.targetOrgId === 'string' ? req.body.targetOrgId : undefined;
+        const result = await service.cancelScheduledPlanChange(req.auth!.userId, targetOrgId);
         res.json(result);
       } catch (err) {
         next(err);
@@ -2214,7 +2342,7 @@ export function createFocusApp(
     }
   );
 
-  app.get('/api/bonus/reports', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+  app.get('/api/bonus/reports', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
     try {
       const startMonth = typeof req.query.startMonth === 'string' ? req.query.startMonth : undefined;
       const endMonth = typeof req.query.endMonth === 'string' ? req.query.endMonth : undefined;
@@ -2224,7 +2352,7 @@ export function createFocusApp(
           ? (req.query.rewardType as 'cash' | 'gift_card' | 'physical_reward' | 'focus_coins' | 'all')
           : 'all';
       res.json(
-        bonusService.getReports(req.auth!.userId, {
+        await bonusService.getReports(req.auth!.userId, {
           startMonth,
           endMonth,
           structureId,
@@ -2239,7 +2367,7 @@ export function createFocusApp(
   app.get(
     '/api/bonus/reports/export',
     requireAuth,
-    (req: AuthedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthedRequest, res: Response, next: NextFunction) => {
       try {
         const format = req.query.format === 'json' ? 'json' : 'csv';
         const startMonth = typeof req.query.startMonth === 'string' ? req.query.startMonth : undefined;
@@ -2249,7 +2377,7 @@ export function createFocusApp(
           typeof req.query.rewardType === 'string'
             ? (req.query.rewardType as 'cash' | 'gift_card' | 'physical_reward' | 'focus_coins' | 'all')
             : 'all';
-        const exported = bonusService.exportReports(req.auth!.userId, {
+        const exported = await bonusService.exportReports(req.auth!.userId, {
           format,
           startMonth,
           endMonth,

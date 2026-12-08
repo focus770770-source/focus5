@@ -376,7 +376,7 @@ export const UI_COPY_EN: UiExperienceCopy = {
     workTab: 'Enterprise Scale',
     monthlyLabel: 'Monthly Billing',
     annualLabel: 'Annual Billing',
-    annualSavingsLabel: 'Annual plan savings (-15%)',
+    annualSavingsLabel: 'Annual plan savings (-10%)',
     activeUsersSliderLabel: 'Estimated Active Monthly Employees',
     baseFeeLabel: 'Company Base Subscription',
     perActiveUserLabel: 'Active-Seat Licensing',

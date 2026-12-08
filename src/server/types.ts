@@ -461,6 +461,26 @@ export type EntitlementFeatureKey =
   | 'enterprise_audit_logs'
   | 'enterprise_seat_expansion';
 
+export const ALL_ENTITLEMENT_FEATURES: readonly EntitlementFeatureKey[] = [
+  'focus_coins_standard',
+  'standard_rewards_catalog',
+  'basic_weekly_analytics',
+  'privacy_d308',
+  'localization_en_he_rtl',
+  'unlimited_teams_departments',
+  'full_analytics_center',
+  'csv_json_exports',
+  'customized_rewards_catalog',
+  'monthly_coin_budgets',
+  'multi_branch_hierarchy',
+  'enterprise_analytics',
+  'enterprise_sla_config',
+  'enterprise_department_budgets',
+  'enterprise_approval_workflows',
+  'enterprise_audit_logs',
+  'enterprise_seat_expansion',
+] as const;
+
 export type EntitlementComplianceStatus = 'COMPLIANT' | 'WARNING' | 'VIOLATION' | 'EXPIRED';
 
 export interface OfficialPlanMatrixDefinition {
@@ -949,10 +969,15 @@ export interface SubscriptionDashboardBundle {
 
 export interface BusinessPlanOption {
   id: SubscriptionPlanTier;
+  tier: SubscriptionPlanTier;
   name: string;
   monthlyPriceUsd: number;
+  annualPriceUsd: number;
   includedSeats: number;
+  maxTeams: number | null;
+  allowsAdditionalSeats: boolean;
   perExtraSeatUsd: number;
+  features: EntitlementFeatureKey[];
   highlights: string[];
 }
 
@@ -2151,6 +2176,28 @@ export interface AdvancedAnalyticsPayload {
     completedSessionsCount: number;
   }>;
   insights: AnalyticsInsight[];
+  enterpriseAnalyticsSummary?: {
+    branchComparison: Array<{
+      structureId: string;
+      name: string;
+      structureType: StructureUnitRecord['structureType'];
+      activeMembersCount: number;
+      focusMinutes: number;
+      completedSessionsCount: number;
+      taskCompletionRatePct: number;
+      coinsEarned: number;
+      monthlyCoinBudget?: number;
+      monthlyCashBudgetUsd?: number;
+      budgetUtilizationPct?: number;
+    }>;
+    slaConfig: EnterpriseSlaConfigRecord | null;
+    departmentBudgets: Array<
+      DepartmentBudgetAllocationRecord & {
+        currentMonthCoinsUsed: number;
+        utilizationPct: number;
+      }
+    >;
+  };
 }
 
 export interface FocusDatabaseSchema {
