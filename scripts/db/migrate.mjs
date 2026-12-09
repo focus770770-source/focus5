@@ -17,6 +17,159 @@ export const MIGRATION_009_TARGET_TABLES = Object.freeze([
 
 export const MIGRATION_009_TEMP_POLICY_NAME = '_deploy_009_migrator';
 export const MIGRATION_ADVISORY_LOCK_NS = 'focus_rewards_schema_migrations';
+export const EXPECTED_MIGRATION_SESSION_USER = 'focus_migrate_service';
+export const DEFAULT_STATEMENT_TIMEOUT_MS = 120_000;
+export const DEFAULT_LOCK_TIMEOUT_MS = 15_000;
+
+/**
+ * Redacts credentials (username/password/sensitive query parameters) from any
+ * PostgreSQL connection URI or error message before logging.
+ */
+export function redactConnectionString(input) {
+  if (!input || typeof input !== 'string') return '';
+  let sanitized = input.replace(
+    /((?:postgres(?:ql)?):\/\/)([^:/\s@]+)(?::([^/\s@]*))?@/gi,
+    '$1$2:***@'
+  );
+  sanitized = sanitized.replace(
+    /([?&](?:password|token|secret|apikey|api_key|sslpassword)=)([^&\s]+)/gi,
+    '$1***'
+  );
+  return sanitized;
+}
+
+export function parsePostgresUri(rawUri) {
+  try {
+    const parsed = new URL(rawUri);
+    return {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      pathname: parsed.pathname,
+      searchParams: parsed.searchParams,
+    };
+  } catch (err) {
+    // Support libpq/pg Unix-socket URIs with userinfo and empty authority:
+    // e.g. postgresql://user:pass@/dbname?host=/cloudsql/project:region:instance
+    const emptyAuthMatch = rawUri.match(/^(postgres(?:ql)?:\/\/[^/@#?]+@)(\/.*)$/i);
+    if (!emptyAuthMatch) {
+      throw err;
+    }
+    const parsed = new URL(`${emptyAuthMatch[1]}localhost${emptyAuthMatch[2]}`);
+    return {
+      protocol: parsed.protocol,
+      hostname: '',
+      pathname: parsed.pathname,
+      searchParams: parsed.searchParams,
+    };
+  }
+}
+
+export function validateTimeoutMs(rawValue, fallbackMs, label) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    return fallbackMs;
+  }
+  const parsed = Number(rawValue);
+  if (!Number.isInteger(parsed) || parsed < 1000 || parsed > 1_800_000) {
+    throw new Error(
+      `Invalid ${label}: expected integer milliseconds between 1000 and 1800000, received "${String(rawValue)}".`
+    );
+  }
+  return parsed;
+}
+
+export function isLoopbackOrSocketHost(hostname) {
+  if (!hostname) return true;
+  const norm = hostname.trim().toLowerCase();
+  return (
+    norm === 'localhost' ||
+    norm === '127.0.0.1' ||
+    norm === '::1' ||
+    norm === '[::1]' ||
+    norm.startsWith('/')
+  );
+}
+
+/**
+ * Strictly requires DATABASE_URL_MIGRATOR. Refuses silent fallback to
+ * DATABASE_URL so migrations never accidentally connect as app/runtime/superuser roles.
+ */
+export function getMigrationConnectionString(env = process.env) {
+  const raw = env?.DATABASE_URL_MIGRATOR;
+  if (!raw || typeof raw !== 'string' || raw.trim() === '') {
+    throw new Error(
+      'Missing DATABASE_URL_MIGRATOR environment variable. Silent fallback to DATABASE_URL is disabled; migrations must connect strictly as focus_migrate_service.'
+    );
+  }
+  const trimmed = raw.trim();
+  let parsed;
+  try {
+    parsed = parsePostgresUri(trimmed);
+  } catch {
+    throw new Error(
+      `Invalid DATABASE_URL_MIGRATOR format (${redactConnectionString(trimmed)}). Expected a valid postgresql:// URI.`
+    );
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error(`Invalid DATABASE_URL_MIGRATOR protocol "${parsed.protocol}". Expected postgresql://.`);
+  }
+  return trimmed;
+}
+
+/**
+ * Enforces TLS verification for remote PostgreSQL hosts while allowing local
+ * Auth Proxy / loopback connections when explicitly loopback or socket-based.
+ */
+export function resolveMigrationSslConfig(connectionString, env = process.env) {
+  let parsed;
+  try {
+    parsed = parsePostgresUri(connectionString);
+  } catch {
+    throw new Error('Cannot resolve SSL configuration from malformed migration connection string.');
+  }
+
+  const host = parsed.searchParams.get('host') || parsed.hostname || '';
+  const isLocal = isLoopbackOrSocketHost(host);
+  const sslMode = (parsed.searchParams.get('sslmode') || env?.PGSSLMODE || '').trim().toLowerCase();
+  const envSslDisable = String(env?.DATABASE_SSL || '').trim().toLowerCase() === 'false';
+
+  if (!isLocal) {
+    if (sslMode === 'disable' || sslMode === 'allow' || envSslDisable) {
+      throw new Error(
+        `Security error: TLS/SSL cannot be disabled for non-local migration host "${host}" (${redactConnectionString(connectionString)}).`
+      );
+    }
+    const ca = env?.DATABASE_SSL_CA ? String(env.DATABASE_SSL_CA).replace(/\\n/g, '\n') : undefined;
+    return ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+  }
+
+  if (sslMode === 'require' || sslMode === 'verify-ca' || sslMode === 'verify-full') {
+    const ca = env?.DATABASE_SSL_CA ? String(env.DATABASE_SSL_CA).replace(/\\n/g, '\n') : undefined;
+    return ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+  }
+
+  return false;
+}
+
+export function buildMigrationPoolConfig(connectionString, env = process.env) {
+  const statementTimeoutMs = validateTimeoutMs(
+    env?.MIGRATION_STATEMENT_TIMEOUT_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS,
+    'MIGRATION_STATEMENT_TIMEOUT_MS'
+  );
+  const lockTimeoutMs = validateTimeoutMs(
+    env?.MIGRATION_LOCK_TIMEOUT_MS,
+    DEFAULT_LOCK_TIMEOUT_MS,
+    'MIGRATION_LOCK_TIMEOUT_MS'
+  );
+
+  return {
+    connectionString,
+    max: 1,
+    ssl: resolveMigrationSslConfig(connectionString, env),
+    statement_timeout: statementTimeoutMs,
+    lock_timeout: lockTimeoutMs,
+  };
+}
 
 /**
  * Masks comments, single-quoted strings, and dollar-quoted blocks with spaces
@@ -158,15 +311,6 @@ export function stripOuterSqlTransactionBoundaries(rawSql, label = 'migration.sq
 /**
  * Generates the fail-closed PostgreSQL 16 atomic wrapper for Migration 009
  * WITHOUT modifying `migrations/009_subscription_integrity_alignment.sql`.
- *
- * Strategy:
- *  - Acquires transactional advisory lock + `SET LOCAL ROLE focus_migrator`
- *  - Verifies `FORCE ROW LEVEL SECURITY` stays enabled (`relrowsecurity = TRUE AND relforcerowsecurity = TRUE`)
- *  - Creates temporary `TO focus_migrator` permissive policies (`_deploy_009_migrator`) ONLY on:
- *      audit_action_catalog, platform_plans, subscriptions, organizations
- *  - Executes the unmodified inner logical body of Migration 009 in the same transaction
- *  - Drops all `_deploy_009_migrator` policies
- *  - Fails closed if ANY `_deploy_%` policy remains in `pg_policies` before `COMMIT;`
  */
 export function buildMigration009AtomicSql(raw009Sql) {
   const inner009Sql = stripOuterSqlTransactionBoundaries(
@@ -251,7 +395,7 @@ COMMIT;
 }
 
 /**
- * Wraps a standard migration (`001`–`008`, `010`) in a single atomic transaction
+ * Wraps a standard migration (`001`–`008`, `010`+) in a single atomic transaction
  * with `pg_advisory_xact_lock` and `SET LOCAL ROLE focus_migrator`.
  */
 export function buildStandardAtomicMigrationSql(rawSql, filename) {
@@ -311,6 +455,144 @@ export function buildMigrationExecutionPlan(migrationsDir = DEFAULT_MIGRATIONS_D
   });
 }
 
+export async function executeMigrationPlan({
+  client,
+  migrationsDir = DEFAULT_MIGRATIONS_DIR,
+  maxVersion = Infinity,
+  statementTimeoutMs = DEFAULT_STATEMENT_TIMEOUT_MS,
+  lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+  log = (msg) => process.stdout.write(msg),
+}) {
+  if (!client || typeof client.query !== 'function') {
+    throw new Error('executeMigrationPlan requires a connected PostgreSQL client.');
+  }
+
+  const stmtTimeout = validateTimeoutMs(statementTimeoutMs, DEFAULT_STATEMENT_TIMEOUT_MS, 'statementTimeoutMs');
+  const lockTimeout = validateTimeoutMs(lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS, 'lockTimeoutMs');
+
+  const plan = buildMigrationExecutionPlan(migrationsDir, maxVersion);
+  const applied = [];
+  const skipped = [];
+  let lockAcquired = false;
+
+  const readAppliedVersionsUnderLock = async () => {
+    const versions = new Set();
+    const tblCheck = await client.query(`SELECT to_regclass('public.schema_migrations') IS NOT NULL AS exists`);
+    if (tblCheck.rows[0]?.exists) {
+      const existing = await client.query(`SELECT version FROM public.schema_migrations ORDER BY version ASC`);
+      for (const row of existing.rows) {
+        versions.add(Number(row.version));
+      }
+    }
+    return versions;
+  };
+
+  try {
+    // 1. Enforce bounded session statement and lock timeouts on this migration connection.
+    await client.query(`SET statement_timeout = '${stmtTimeout}ms';`);
+    await client.query(`SET lock_timeout = '${lockTimeout}ms';`);
+
+    // 2. Verify connected login role BEFORE acquiring locks or mutating anything:
+    //    must connect strictly as focus_migrate_service and BOTH login & target roles
+    //    must remain NOSUPERUSER NOBYPASSRLS.
+    const preRoleCheck = await client.query(
+      `SELECT SESSION_USER AS session_user,
+              CURRENT_USER AS current_user,
+              (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = SESSION_USER) AS session_unsafe_attrs,
+              (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = 'focus_migrator') AS migrator_unsafe_attrs`
+    );
+    const preRow = preRoleCheck.rows[0];
+    if (preRow?.session_user !== EXPECTED_MIGRATION_SESSION_USER) {
+      throw new Error(
+        `Security check failed: migrations must connect as SESSION_USER ${EXPECTED_MIGRATION_SESSION_USER}; got ${preRow?.session_user}`
+      );
+    }
+    if (preRow?.session_unsafe_attrs) {
+      throw new Error(
+        `Security check failed: login role ${EXPECTED_MIGRATION_SESSION_USER} must remain NOSUPERUSER NOBYPASSRLS.`
+      );
+    }
+    if (preRow?.migrator_unsafe_attrs) {
+      throw new Error('Security check failed: focus_migrator must remain NOSUPERUSER NOBYPASSRLS.');
+    }
+
+    // 3. Acquire session-level advisory lock strictly BEFORE inspecting schema_migrations so
+    //    concurrent runners cannot cache a stale appliedVersions snapshot before another commits.
+    await client.query(`SELECT pg_advisory_lock(hashtext($1)::BIGINT);`, [MIGRATION_ADVISORY_LOCK_NS]);
+    lockAcquired = true;
+
+    // 4. Assume focus_migrator up front so schema_migrations SELECT passes FORCE RLS, then verify again.
+    await client.query('SET ROLE focus_migrator;');
+
+    const roleCheck = await client.query(
+      `SELECT SESSION_USER AS session_user,
+              CURRENT_USER AS current_user,
+              (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = 'focus_migrator') AS unsafe_attrs`
+    );
+    const postRow = roleCheck.rows[0];
+    if (postRow?.session_user !== EXPECTED_MIGRATION_SESSION_USER) {
+      throw new Error(
+        `Security check failed: unexpected SESSION_USER ${postRow?.session_user} after SET ROLE.`
+      );
+    }
+    if (postRow?.current_user !== 'focus_migrator') {
+      throw new Error(`Connected migration role must assume focus_migrator; got ${postRow?.current_user}`);
+    }
+    if (postRow?.unsafe_attrs) {
+      throw new Error('Security check failed: focus_migrator must remain NOSUPERUSER NOBYPASSRLS.');
+    }
+
+    // 5. Authoritative read of committed migrations strictly AFTER acquiring the advisory lock.
+    let appliedVersions = await readAppliedVersionsUnderLock();
+
+    for (const step of plan) {
+      if (appliedVersions.has(step.version)) {
+        log(`[skip] Migration ${step.version} (${step.filename}) already recorded.\n`);
+        skipped.push(step.version);
+        continue;
+      }
+
+      log(
+        `[apply] Migration ${step.version} (${step.filename})${
+          step.requires009TemporaryPolicyWrapper ? ' [atomic _deploy_009_migrator wrapper]' : ''
+        }...\n`
+      );
+      try {
+        await client.query(step.executableSql);
+      } catch (err) {
+        await client.query('ROLLBACK;').catch(() => {});
+        const msg = redactConnectionString(err instanceof Error ? err.message : String(err));
+        throw new Error(`Migration ${step.filename} failed and rolled back cleanly: ${msg}`);
+      }
+
+      // Refresh from DB while still holding the session lock
+      appliedVersions = await readAppliedVersionsUnderLock();
+      applied.push(step.version);
+    }
+
+    // 6. Final safety assertion on the connection while still holding the lock
+    const leftover = await client.query(
+      `SELECT schemaname || '.' || tablename || '.' || policyname AS fq_policy
+       FROM pg_policies
+       WHERE schemaname = 'public' AND policyname LIKE '\\_deploy\\_%' ESCAPE '\\'`
+    );
+    if (leftover.rows.length > 0) {
+      throw new Error(
+        `Unexpected temporary _deploy_* policies present after migration run: ${leftover.rows.map((r) => r.fq_policy).join(', ')}`
+      );
+    }
+
+    log('[done] All planned migrations verified and applied atomically.\n');
+    return { applied, skipped };
+  } finally {
+    if (lockAcquired) {
+      await client
+        .query(`SELECT pg_advisory_unlock(hashtext($1)::BIGINT);`, [MIGRATION_ADVISORY_LOCK_NS])
+        .catch(() => {});
+    }
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const dryRunPlan = args.includes('--plan') || args.includes('--verify-only');
@@ -346,73 +628,19 @@ async function main() {
     return;
   }
 
-  const connectionString = process.env.DATABASE_URL_MIGRATOR || process.env.DATABASE_URL;
-  if (!connectionString) {
-    throw new Error(
-      'Missing DATABASE_URL_MIGRATOR (preferred) or DATABASE_URL environment variable for live migration execution.'
-    );
-  }
-
-  const pool = new pg.Pool({ connectionString, max: 1 });
+  const connectionString = getMigrationConnectionString(process.env);
+  const poolConfig = buildMigrationPoolConfig(connectionString, process.env);
+  const pool = new pg.Pool(poolConfig);
   const client = await pool.connect();
 
   try {
-    // Assume focus_migrator up front so schema_migrations SELECT passes FORCE RLS
-    await client.query('SET ROLE focus_migrator;');
-
-    const roleCheck = await client.query(
-      `SELECT CURRENT_USER AS current_user,
-              (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = 'focus_migrator') AS unsafe_attrs`
-    );
-    const currentUser = roleCheck.rows[0]?.current_user;
-    if (currentUser !== 'focus_migrator') {
-      throw new Error(`Connected migration role must assume focus_migrator; got ${currentUser}`);
-    }
-    if (roleCheck.rows[0]?.unsafe_attrs) {
-      throw new Error('Security check failed: focus_migrator must remain NOSUPERUSER NOBYPASSRLS.');
-    }
-
-    const appliedVersions = new Set();
-    const tblCheck = await client.query(`SELECT to_regclass('public.schema_migrations') IS NOT NULL AS exists`);
-    if (tblCheck.rows[0]?.exists) {
-      const existing = await client.query(`SELECT version FROM public.schema_migrations ORDER BY version ASC`);
-      for (const row of existing.rows) {
-        appliedVersions.add(Number(row.version));
-      }
-    }
-
-    for (const step of plan) {
-      if (appliedVersions.has(step.version)) {
-        process.stdout.write(`[skip] Migration ${step.version} (${step.filename}) already recorded.\n`);
-        continue;
-      }
-
-      process.stdout.write(
-        `[apply] Migration ${step.version} (${step.filename})${
-          step.requires009TemporaryPolicyWrapper ? ' [atomic _deploy_009_migrator wrapper]' : ''
-        }...\n`
-      );
-      try {
-        await client.query(step.executableSql);
-      } catch (err) {
-        await client.query('ROLLBACK;').catch(() => {});
-        throw new Error(`Migration ${step.filename} failed and rolled back cleanly: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    // Final safety assertion on the connection before exit
-    const leftover = await client.query(
-      `SELECT schemaname || '.' || tablename || '.' || policyname AS fq_policy
-       FROM pg_policies
-       WHERE schemaname = 'public' AND policyname LIKE '\\_deploy\\_%' ESCAPE '\\'`
-    );
-    if (leftover.rows.length > 0) {
-      throw new Error(
-        `Unexpected temporary _deploy_* policies present after migration run: ${leftover.rows.map((r) => r.fq_policy).join(', ')}`
-      );
-    }
-
-    process.stdout.write('[done] All planned migrations verified and applied atomically.\n');
+    await executeMigrationPlan({
+      client,
+      migrationsDir: DEFAULT_MIGRATIONS_DIR,
+      maxVersion,
+      statementTimeoutMs: poolConfig.statement_timeout,
+      lockTimeoutMs: poolConfig.lock_timeout,
+    });
   } finally {
     client.release();
     await pool.end();
@@ -422,7 +650,8 @@ async function main() {
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isEntrypoint) {
   main().catch((err) => {
-    process.stderr.write(`${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
+    const msg = redactConnectionString(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.stderr.write(`${msg}\n`);
     process.exitCode = 1;
   });
 }

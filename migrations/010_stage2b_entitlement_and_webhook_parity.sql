@@ -438,6 +438,23 @@ ALTER TABLE public.audit_action_catalog NO FORCE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.audit_action_catalog
   ADD COLUMN IF NOT EXISTS delegable_custom_permissions TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 
+ALTER TABLE public.audit_action_catalog
+  DROP CONSTRAINT IF EXISTS audit_action_catalog_emitter_class_check;
+
+ALTER TABLE public.audit_action_catalog
+  ADD CONSTRAINT audit_action_catalog_emitter_class_check CHECK (
+    emitter_class IN (
+      'internal_bootstrap',
+      'internal_onboarding',
+      'internal_auth',
+      'internal_webhook',
+      'internal_security',
+      'authenticated',
+      'authenticated_self',
+      'authenticated_security'
+    )
+  );
+
 INSERT INTO public.audit_action_catalog (
   action_code, audit_scope, emitter_class, allowed_actor_roles, require_matching_org, description, delegable_custom_permissions
 ) VALUES
