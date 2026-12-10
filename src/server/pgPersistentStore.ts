@@ -726,9 +726,54 @@ export async function createPostgresFocusDatabase<TState>(params: {
            END AS max_ver`
         );
         migrationVersion = verRes.rows[0]?.max_ver ?? null;
-      } catch {
-        // runtime role may intentionally lack schema_migrations SELECT privilege; non-fatal
-        migrationVersion = null;
+      } catch (migErr) {
+        // Runtime roles (e.g. focus_app_service) intentionally lack schema_migrations SELECT privilege (SQLSTATE 42501).
+        // Only on 42501, probe PostgreSQL system catalogs using the same runtime pool to verify Migration 015 artifacts.
+        const sqlState =
+          migErr && typeof migErr === 'object' && 'code' in migErr
+            ? String((migErr as { code?: unknown }).code ?? '')
+            : '';
+        if (sqlState === '42501') {
+          try {
+            const catRes = await pool.query<{
+              has_state_table: boolean | null;
+              has_load_fn: boolean | null;
+              has_save_fn: boolean | null;
+              can_load: boolean | null;
+              can_save: boolean | null;
+            }>(
+              `SELECT
+                 (to_regclass('public.focus_runtime_state') IS NOT NULL) AS has_state_table,
+                 (to_regprocedure('public.runtime_app_state_load(text)') IS NOT NULL) AS has_load_fn,
+                 (to_regprocedure('public.runtime_app_state_save(text, bigint, jsonb)') IS NOT NULL) AS has_save_fn,
+                 CASE
+                   WHEN to_regprocedure('public.runtime_app_state_load(text)') IS NOT NULL
+                   THEN has_function_privilege(current_user, 'public.runtime_app_state_load(text)', 'EXECUTE')
+                   ELSE FALSE
+                 END AS can_load,
+                 CASE
+                   WHEN to_regprocedure('public.runtime_app_state_save(text, bigint, jsonb)') IS NOT NULL
+                   THEN has_function_privilege(current_user, 'public.runtime_app_state_save(text, bigint, jsonb)', 'EXECUTE')
+                   ELSE FALSE
+                 END AS can_save`
+            );
+            const row = catRes.rows[0];
+            migrationVersion =
+              row &&
+              row.has_state_table === true &&
+              row.has_load_fn === true &&
+              row.has_save_fn === true &&
+              row.can_load === true &&
+              row.can_save === true
+                ? 15
+                : null;
+          } catch {
+            migrationVersion = null;
+          }
+        } else {
+          // Do not interpret unrelated database errors as proof that Migration 015 exists.
+          migrationVersion = null;
+        }
       }
       return {
         ok: true,
