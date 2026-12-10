@@ -5,7 +5,7 @@ import {
   recordEntitlementViolationInDb,
 } from './entitlementEngine.ts';
 import { ApiHttpError } from './focusBackend.ts';
-import type { JsonFileDatabase } from './persistentStore.ts';
+import type { PersistentStateStore } from './persistentStore.ts';
 import {
   ALL_GRANULAR_PERMISSIONS,
   ROLE_DEFAULT_GRANULAR_PERMISSIONS,
@@ -405,9 +405,9 @@ function isReservedStatus(status: BonusRecommendationRecord['status']): boolean 
 }
 
 export class BonusBackendService {
-  private readonly db: JsonFileDatabase<FocusDatabaseSchema>;
+  private readonly db: PersistentStateStore<FocusDatabaseSchema>;
 
-  constructor(db: JsonFileDatabase<FocusDatabaseSchema>) {
+  constructor(db: PersistentStateStore<FocusDatabaseSchema>) {
     this.db = db;
   }
 

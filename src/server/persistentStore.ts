@@ -19,7 +19,12 @@ export interface BackupVerificationResult {
   readonly error?: string;
 }
 
-export interface JsonFileDatabase<TState> {
+export interface RestoreBackupResult {
+  readonly restoredRevision: number;
+  readonly sha256: string;
+}
+
+export interface PersistentStateStore<TState> {
   read(): TState;
   update<TResult>(mutator: (draft: TState) => TResult): TResult;
   transact<TResult>(mutator: (draft: TState) => TResult | Promise<TResult>): Promise<TResult>;
@@ -27,8 +32,11 @@ export interface JsonFileDatabase<TState> {
   getFilePath(): string;
   createBackup(label?: string): BackupSnapshotResult;
   verifyBackup(backupFilename: string, expectedSha256?: string): BackupVerificationResult;
-  restoreBackup(backupFilename: string, expectedSha256?: string): { restoredRevision: number; sha256: string };
   listBackups(): Array<{ filename: string; sizeBytes: number; modifiedAt: string }>;
+}
+
+export interface JsonFileDatabase<TState> extends PersistentStateStore<TState> {
+  restoreBackup(backupFilename: string, expectedSha256?: string): RestoreBackupResult;
 }
 
 function sha256Hex(content: string | Buffer): string {

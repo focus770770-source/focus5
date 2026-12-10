@@ -140,25 +140,21 @@ export function createFocusAppWithStore(
   app.locals.focusDb = db;
   app.locals.pgDb = pgDb;
 
-  // Ensure PostgreSQL-backed writes commit durably before mutation JSON responses flush
+  // Ensure PostgreSQL-backed writes commit durably before responses (JSON or export/text) flush
   if (pgDb) {
     app.use((req: Request, res: Response, next: NextFunction) => {
-      const method = req.method.toUpperCase();
-      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-        next();
-        return;
-      }
       const origJson = res.json.bind(res);
+      const origSend = res.send.bind(res);
       let flushing = false;
-      res.json = ((body?: unknown) => {
+      const flushThen = (sendFn: () => Response): Response => {
         if (flushing || !pgDb.hasPendingWrites()) {
-          return origJson(body);
+          return sendFn();
         }
         flushing = true;
         void pgDb
           .flush()
           .then(() => {
-            if (!res.headersSent) origJson(body);
+            if (!res.headersSent) sendFn();
           })
           .catch((err) => {
             if (!res.headersSent) {
@@ -166,14 +162,17 @@ export function createFocusAppWithStore(
                 path: req.path,
                 error: err instanceof Error ? err.message : 'PostgreSQL commit failed.',
               });
-              res.status(503).json({
+              res.status(503);
+              origJson({
                 error: 'PERSISTENCE_UNAVAILABLE',
                 message: 'Failed to persist changes to database.',
               });
             }
           });
         return res;
-      }) as Response['json'];
+      };
+      res.json = ((body?: unknown) => flushThen(() => origJson(body))) as Response['json'];
+      res.send = ((body?: unknown) => flushThen(() => origSend(body))) as Response['send'];
       next();
     });
   }
@@ -2550,11 +2549,23 @@ async function startServer() {
   let pgDb: PostgresJsonDatabase<FocusDatabaseSchema> | null = null;
 
   if (databaseUrl && process.env.FORCE_JSON_FILE_STORAGE !== 'true') {
-    pgDb = await createPostgresFocusDatabase({
-      connectionString: databaseUrl,
-      createInitialState: createInitialFocusDatabase,
-    });
-    db = pgDb;
+    try {
+      pgDb = await createPostgresFocusDatabase({
+        connectionString: databaseUrl,
+        createInitialState: createInitialFocusDatabase,
+      });
+      db = pgDb;
+    } catch (err) {
+      if (isProd && !allowJsonInProd) {
+        throw err;
+      }
+      console.warn(
+        '[AI Studio] PostgreSQL unavailable — falling back to JSON file storage:',
+        err instanceof Error ? redactPostgresUri(err.message) : err
+      );
+      const dbPath = path.resolve(process.cwd(), 'data', 'focus-rewards-db.json');
+      db = createJsonFileDatabase(dbPath, createInitialFocusDatabase);
+    }
   } else {
     const dbPath = path.resolve(process.cwd(), 'data', 'focus-rewards-db.json');
     db = createJsonFileDatabase(dbPath, createInitialFocusDatabase);

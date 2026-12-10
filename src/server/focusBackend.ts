@@ -48,7 +48,7 @@ import {
   type VerifiedWebhookEvent,
 } from './paymentGateway.ts';
 import { inspectPostgresMigrationReadiness } from './pgMigrationReadiness.ts';
-import type { JsonFileDatabase } from './persistentStore.ts';
+import type { PersistentStateStore } from './persistentStore.ts';
 import {
   createDefaultSchoolGeofenceConfig,
   createInitialFocusDatabase,
@@ -2072,7 +2072,7 @@ export interface OrganizationTenantIndex {
 const STEP_UP_TTL_MS = 15 * 60 * 1000;
 
 export class FocusBackendService {
-  private readonly store: JsonFileDatabase<FocusDatabaseSchema>;
+  private readonly store: PersistentStateStore<FocusDatabaseSchema>;
   private readonly loginFailures = new Map<
     string,
     { count: number; firstAttemptMs: number; lockedUntilMs: number }
@@ -2089,7 +2089,7 @@ export class FocusBackendService {
   }) => Promise<EmailDeliveryResult>;
 
   constructor(
-    store: JsonFileDatabase<FocusDatabaseSchema>,
+    store: PersistentStateStore<FocusDatabaseSchema>,
     options?: {
       emailDispatcher?: (params: {
         to: string;

@@ -722,7 +722,7 @@ END $$;
 
 ROLLBACK;
 
--- 4.2 Tenant Employee violation recording + cross-org denial + audit_verify_chain()
+-- 4.2 Tenant Employee violation recording + cross-org denial + employee audit_verify_chain() denial
 BEGIN;
 RESET ROLE;
 SET LOCAL ROLE focus_migrator;
@@ -739,22 +739,16 @@ DO $$
 BEGIN
   INSERT INTO public.organizations (id, name, slug, domain, subscription_plan, subscription_status, seat_limit, monthly_price_estimate)
   VALUES
-    ('t2b1-plat-hq2', 'Platform Test HQ 2', 't2b1-plat-hq2', 'platform', 'FOCUS Enterprise', 'active', 350, 0),
     ('t2b1-ten-2', 'Privacy Tenant 2', 't2b1-ten-2', 'work', 'FOCUS Starter', 'active', 25, 199.00),
     ('t2b1-ten-other', 'Other Tenant', 't2b1-ten-other', 'work', 'FOCUS Starter', 'active', 25, 199.00);
 
   INSERT INTO public.users (id, organization_id, email, display_name, role, domain, status, password_hash, is_root_super_admin)
   VALUES
-    ('t2b1-plat-admin2', 't2b1-plat-hq2', 'plat-admin2@t2b1.test', 'Test Platform Admin 2', 'platform:platform_admin', 'platform', 'active', 'hash', FALSE),
     ('t2b1-ten2-emp', 't2b1-ten-2', 'emp2@t2b1.test', 'Emp 2', 'work:employee', 'work', 'active', 'hash', FALSE);
 
   PERFORM public._auth_insert_session_internal(
     encode(public.digest(convert_to('raw-session-token-ten2-emp-00001', 'UTF8'), 'sha256'), 'hex'),
     't2b1-ten2-emp', 't2b1-ten-2', 'work', 'work:employee', FALSE, NOW() + INTERVAL '1 day', NOW() + INTERVAL '1 day'
-  );
-  PERFORM public._auth_insert_session_internal(
-    encode(public.digest(convert_to('raw-session-token-plat-admin2-01', 'UTF8'), 'sha256'), 'hex'),
-    't2b1-plat-admin2', 't2b1-plat-hq2', 'platform', 'platform:platform_admin', FALSE, NOW() + INTERVAL '1 day', NOW() + INTERVAL '1 day'
   );
 END $$;
 
@@ -763,7 +757,6 @@ SET LOCAL ROLE focus_app_runtime;
 DO $$
 DECLARE
   v_rec RECORD;
-  v_chain RECORD;
 BEGIN
   PERFORM * FROM public.auth_init_session_context('raw-session-token-ten2-emp-00001');
 
@@ -810,6 +803,82 @@ BEGIN
         RAISE EXCEPTION 'T4.2f FAILED: Expected ACTION_REQUIRES_INTERNAL_DEFINER_RPC, got: %', SQLERRM;
       END IF;
   END;
+
+  -- Preserve employee-session denial on administrative audit_verify_chain()
+  BEGIN
+    PERFORM * FROM public.audit_verify_chain();
+    RAISE EXCEPTION 'T4.2e-NEG FAILED: Tenant employee was permitted to execute audit_verify_chain()';
+  EXCEPTION
+    WHEN insufficient_privilege THEN
+      IF SQLERRM NOT LIKE 'AUDIT_VERIFICATION_FORBIDDEN%' THEN
+        RAISE EXCEPTION 'T4.2e-NEG FAILED: Expected AUDIT_VERIFICATION_FORBIDDEN, got: %', SQLERRM;
+      END IF;
+  END;
+END $$;
+
+ROLLBACK;
+
+-- 4.2e Authorized platform-admin audit_verify_chain() after violation recording
+-- (Separate transaction because auth_init_session_context() is strictly write-once per xact_id)
+BEGIN;
+RESET ROLE;
+SET LOCAL ROLE focus_migrator;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public._db_context_keys WHERE purpose = 'context_mac' AND status = 'active') THEN
+    PERFORM public.auth_rotate_context_key(FALSE);
+  END IF;
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE focus_definer;
+DO $$
+BEGIN
+  INSERT INTO public.organizations (id, name, slug, domain, subscription_plan, subscription_status, seat_limit, monthly_price_estimate)
+  VALUES
+    ('t2b1-plat-hq2', 'Platform Test HQ 2', 't2b1-plat-hq2', 'platform', 'FOCUS Enterprise', 'active', 350, 0),
+    ('t2b1-ten-2', 'Privacy Tenant 2', 't2b1-ten-2', 'work', 'FOCUS Starter', 'active', 25, 199.00);
+
+  INSERT INTO public.users (id, organization_id, email, display_name, role, domain, status, password_hash, is_root_super_admin)
+  VALUES
+    ('t2b1-plat-admin2', 't2b1-plat-hq2', 'plat-admin2@t2b1.test', 'Test Platform Admin 2', 'platform:platform_admin', 'platform', 'active', 'hash', FALSE),
+    ('t2b1-ten2-emp', 't2b1-ten-2', 'emp2@t2b1.test', 'Emp 2', 'work:employee', 'work', 'active', 'hash', FALSE);
+
+  INSERT INTO public.entitlement_violations (
+    id, organization_id, organization_name, affected_feature, expected_entitlement,
+    actual_attempt_or_discrepancy, severity, detection_source, actor_user_id, actor_role, resolution_status
+  ) VALUES (
+    'viol-t2b1-42e', 't2b1-ten-2', 'Privacy Tenant 2', 'csv_json_exports', 'growth_required',
+    'Blocked export for [redacted-email]', 'violation', 'api_guard', 't2b1-ten2-emp', 'work:employee', 'open'
+  );
+
+  PERFORM public._audit_append_internal(
+    NULL,
+    't2b1-ten-2',
+    'work',
+    't2b1-ten2-emp',
+    'emp2@t2b1.test',
+    'work:employee',
+    'ENTITLEMENT_VIOLATION_RECORDED',
+    'viol-t2b1-42e',
+    'Entitlement violation (csv_json_exports) via api_guard',
+    'security',
+    jsonb_build_object('affectedFeature', 'csv_json_exports', 'severity', 'violation', 'detectionSource', 'api_guard')
+  );
+
+  PERFORM public._auth_insert_session_internal(
+    encode(public.digest(convert_to('raw-session-token-plat-admin2-01', 'UTF8'), 'sha256'), 'hex'),
+    't2b1-plat-admin2', 't2b1-plat-hq2', 'platform', 'platform:platform_admin', FALSE, NOW() + INTERVAL '1 day', NOW() + INTERVAL '1 day'
+  );
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE focus_app_runtime;
+DO $$
+DECLARE
+  v_chain RECORD;
+BEGIN
+  PERFORM * FROM public.auth_init_session_context('raw-session-token-plat-admin2-01');
 
   SELECT * INTO v_chain FROM public.audit_verify_chain();
   IF NOT COALESCE(v_chain.valid, FALSE) OR COALESCE(v_chain.total_checked, 0) < 1 THEN
@@ -1253,7 +1322,7 @@ DO $$
 DECLARE
   v_cnt INTEGER;
 BEGIN
-  SET LOCAL app.current_role = 'platform:platform_admin';
+  PERFORM set_config('app.current_role', 'platform:platform_admin', TRUE);
   SET LOCAL app.current_org_id = 't2b2-ten-b';
   SET LOCAL app.current_user_id = 't2b2-plat-active';
 
@@ -1834,9 +1903,6 @@ SET LOCAL ROLE focus_webhook_runtime;
 DO $$
 DECLARE
   v_res RECORD;
-  v_sub RECORD;
-  v_ctr_seats INTEGER;
-  v_pack_status TEXT;
 BEGIN
   -- T8.1a Same-tier monthly -> annual without p_pending_upgrade_id fails closed
   BEGIN
@@ -1864,11 +1930,27 @@ BEGIN
     2149.00, 'USD', 'ch_81c', 'INV-81C', NULL, NULL, NULL, NULL, NOW(),
     'annual', 'starter', NULL, NULL, 'chk-t2b22-cycle-ann', FALSE, FALSE
   );
-  SELECT * INTO v_sub FROM public.subscriptions WHERE id = 't2b22-sub-cycle';
-  IF NOT v_res.applied OR v_sub.billing_cycle <> 'annual' OR v_sub.contract_price_usd <> 2149.00 THEN
+  IF NOT v_res.applied THEN
     RAISE EXCEPTION 'T8.1c FAILED: Annual billing-cycle checkout activation mismatch';
   END IF;
+END $$;
 
+RESET ROLE;
+SET LOCAL ROLE focus_definer;
+DO $$
+DECLARE
+  v_sub RECORD;
+BEGIN
+  SELECT * INTO v_sub FROM public.subscriptions WHERE id = 't2b22-sub-cycle';
+  IF v_sub.billing_cycle <> 'annual' OR v_sub.contract_price_usd <> 2149.00 THEN
+    RAISE EXCEPTION 'T8.1c FAILED: Annual billing-cycle checkout activation mismatch';
+  END IF;
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE focus_webhook_runtime;
+DO $$
+BEGIN
   -- T8.1d Unsolicited downgrade with 30 occupied users > 25 target seats raises SEATS_IN_USE
   BEGIN
     PERFORM * FROM public.billing_apply_verified_webhook_outcome_v2(
@@ -1900,6 +1982,16 @@ BEGIN
     100.00, 'USD', 're_81f2_seat', NULL, NULL, NULL, NULL, 'Customer requested seat pack refund', NOW(),
     NULL, NULL, NULL, NULL, NULL, FALSE, FALSE
   );
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE focus_definer;
+DO $$
+DECLARE
+  v_sub RECORD;
+  v_ctr_seats INTEGER;
+  v_pack_status TEXT;
+BEGIN
   SELECT * INTO v_sub FROM public.subscriptions WHERE id = 't2b22-sub-ent';
   SELECT seat_limit INTO v_ctr_seats FROM public.subscription_contracts WHERE id = 'ctr-t2b22-ent-1';
   SELECT payment_status INTO v_pack_status FROM public.additional_seat_purchases WHERE id = 'seat-t2b22-pack-1';
@@ -1907,7 +1999,12 @@ BEGIN
     RAISE EXCEPTION 'T8.1f FAILED: Seat-pack refund reversal mismatch (sub=%, ctr=%, pack=%)',
       v_sub.seat_limit, v_ctr_seats, v_pack_status;
   END IF;
+END $$;
 
+RESET ROLE;
+SET LOCAL ROLE focus_webhook_runtime;
+DO $$
+BEGIN
   -- T8.1g Duplicate caller-supplied invoice number raises 23505 instead of mutating ID
   BEGIN
     PERFORM * FROM public.billing_apply_verified_webhook_outcome_v2(
@@ -1924,6 +2021,14 @@ BEGIN
     75.00, 'USD', 're_81h_refund', NULL, NULL, NULL, NULL, 'Regular invoice refund', NOW(),
     NULL, NULL, NULL, NULL, NULL, FALSE, FALSE
   );
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE focus_definer;
+DO $$
+DECLARE
+  v_pack_status TEXT;
+BEGIN
   SELECT payment_status INTO v_pack_status FROM public.additional_seat_purchases WHERE id = 'seat-t2b22-pack-2';
   IF v_pack_status <> 'paid' THEN
     RAISE EXCEPTION 'T8.1h FAILED: Seat pack was erroneously cancelled when regular payment had notes IS NULL (status=%)', v_pack_status;
@@ -2353,7 +2458,7 @@ RESET ROLE;
 SET LOCAL ROLE focus_app_runtime;
 DO $$
 DECLARE
-  v_ev_hash TEXT := encode(public.digest(convert_to('raw-ev-token-t2b3-0001', 'UTF8'), 'sha256'), 'hex');
+  v_ev_hash TEXT := encode(pg_catalog.sha256(convert_to('raw-ev-token-t2b3-0001', 'UTF8')), 'hex');
   v_ev_res RECORD;
   v_life RECORD;
   v_man RECORD;

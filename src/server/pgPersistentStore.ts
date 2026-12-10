@@ -5,7 +5,8 @@ import pg from 'pg';
 import type {
   BackupSnapshotResult,
   BackupVerificationResult,
-  JsonFileDatabase,
+  PersistentStateStore,
+  RestoreBackupResult,
 } from './persistentStore.ts';
 
 const DEFAULT_STATE_KEY = 'primary';
@@ -110,8 +111,9 @@ export interface PostgresDatabaseHealth {
   readonly error?: string;
 }
 
-export interface PostgresJsonDatabase<TState> extends JsonFileDatabase<TState> {
+export interface PostgresJsonDatabase<TState> extends PersistentStateStore<TState> {
   readonly engine: 'postgresql';
+  restoreBackup(backupFilename: string, expectedSha256?: string): Promise<RestoreBackupResult>;
   flush(): Promise<void>;
   hasPendingWrites(): boolean;
   ping(): Promise<PostgresDatabaseHealth>;
@@ -192,6 +194,7 @@ export async function createPostgresFocusDatabase<TState>(params: {
     connectionTimeoutMillis: Math.max(3_000, Number(env.DATABASE_CONNECT_TIMEOUT_MS) || 10_000),
     ssl,
   });
+  pool.on('error', () => undefined);
 
   let mode: 'rpc' | 'table' = 'table';
   let state: TState;
@@ -554,17 +557,39 @@ export async function createPostgresFocusDatabase<TState>(params: {
     }
   };
 
-  const restoreBackup = (backupFilename: string, expectedSha256?: string) => {
+  const restoreBackup = async (
+    backupFilename: string,
+    expectedSha256?: string
+  ): Promise<RestoreBackupResult> => {
     const check = verifyBackup(backupFilename, expectedSha256);
     if (!check.valid || !check.sha256) {
       throw new Error(check.error ?? 'Backup verification failed.');
     }
-    createBackup('pre-restore');
+    const verifiedSha256 = check.sha256;
     const targetPath = resolveConfinedPath(backupsDir, backupFilename);
     const raw = fs.readFileSync(targetPath, 'utf8');
     const parsedState = JSON.parse(raw) as TState;
-    void commitState(parsedState).catch(() => undefined);
-    return { restoredRevision: revision, sha256: check.sha256 };
+
+    const run = txTail.then(async (): Promise<RestoreBackupResult> => {
+      // Wait for any already-queued writes before taking pre-restore backup and overwriting PG state
+      await persistTail;
+      createBackup('pre-restore');
+      const prevState = state;
+      const prevRevision = revision;
+      try {
+        await commitState(parsedState);
+        return { restoredRevision: revision, sha256: verifiedSha256 };
+      } catch (err) {
+        state = prevState;
+        revision = prevRevision;
+        throw err;
+      }
+    });
+    txTail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   };
 
   const listBackups = () => {
