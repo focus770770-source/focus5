@@ -86,3 +86,32 @@ export function startMaintenanceJobs(params: {
     runOnce,
   };
 }
+
+export const DEFAULT_TRUST_PROXY_HOPS = 1;
+export const MAX_TRUST_PROXY_HOPS = 10;
+
+/**
+ * Validates TRUST_PROXY_HOPS so Express `trust proxy` never uses unsafe catch-all
+ * values (such as `true` or arbitrary large numbers that enable X-Forwarded-For spoofing).
+ * - Unset / empty: defaults to 1 (single reverse proxy hop).
+ * - 0: direct non-proxied exposure (ignores X-Forwarded-For).
+ * - 1..10: exact number of trusted proxy hops (e.g., 1 for single LB/proxy, 2 for CDN + LB).
+ */
+export function resolveTrustProxyHops(rawValue: string | undefined = process.env.TRUST_PROXY_HOPS): number {
+  if (rawValue === undefined || rawValue.trim() === '') {
+    return DEFAULT_TRUST_PROXY_HOPS;
+  }
+  const trimmed = rawValue.trim();
+  if (!/^(0|[1-9]\d*)$/.test(trimmed)) {
+    throw new Error(
+      `Invalid TRUST_PROXY_HOPS value "${trimmed}": must be an integer between 0 and ${MAX_TRUST_PROXY_HOPS}.`
+    );
+  }
+  const hops = Number(trimmed);
+  if (!Number.isSafeInteger(hops) || hops < 0 || hops > MAX_TRUST_PROXY_HOPS) {
+    throw new Error(
+      `Invalid TRUST_PROXY_HOPS value "${trimmed}": must be between 0 and ${MAX_TRUST_PROXY_HOPS}.`
+    );
+  }
+  return hops;
+}

@@ -12,7 +12,11 @@ import {
 import { getEmailServiceStatus, type EmailDeliveryResult, type TransactionalEmailType } from './src/server/emailService.ts';
 import { BonusBackendService } from './src/server/bonusBackend.ts';
 import { ApiHttpError, FocusBackendService } from './src/server/focusBackend.ts';
-import { startMaintenanceJobs, structuredLog } from './src/server/opsInfrastructure.ts';
+import {
+  resolveTrustProxyHops,
+  startMaintenanceJobs,
+  structuredLog,
+} from './src/server/opsInfrastructure.ts';
 import {
   getPaymentGatewayStatus,
   normalizeVerifiedWebhookEvent,
@@ -38,9 +42,11 @@ interface AuthedRequest extends Request {
   };
 }
 
+export { resolveTrustProxyHops };
+
 function getClientIp(req: Request): string {
-  // Rely on Express req.ip (which honors `trust proxy = 1`) rather than raw
-  // client-spoofable X-Forwarded-For[0] to prevent rate-limit bypasses.
+  // Rely on Express req.ip (which honors validated TRUST_PROXY_HOPS, default 1) rather than
+  // raw client-spoofable X-Forwarded-For[0] to prevent rate-limit bypasses.
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
@@ -120,13 +126,14 @@ export function createFocusAppWithStore(
 ) {
   assertAuthConfiguration();
 
+  const trustProxyHops = resolveTrustProxyHops();
   const pgDb = isPostgresStore(db) ? db : null;
   const service = new FocusBackendService(db, { emailDispatcher: options?.emailDispatcher });
   const bonusService = new BonusBackendService(db);
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', trustProxyHops);
   app.use(
     express.json({
       limit: '6mb',
@@ -139,20 +146,36 @@ export function createFocusAppWithStore(
   app.locals.bonusService = bonusService;
   app.locals.focusDb = db;
   app.locals.pgDb = pgDb;
+  app.locals.trustProxyHops = trustProxyHops;
 
-  // Ensure PostgreSQL-backed writes commit durably before responses (JSON or export/text) flush
+  // Ensure PostgreSQL-backed writes created by this request commit durably before responses
+  // (JSON or export/text) flush, while isolating failures per request.
   if (pgDb) {
     app.use((req: Request, res: Response, next: NextFunction) => {
       const origJson = res.json.bind(res);
       const origSend = res.send.bind(res);
       let flushing = false;
+
+      const shouldFlushForRequest = (): boolean => {
+        if (pgDb.hasRequestPendingWrites) {
+          return pgDb.hasRequestPendingWrites();
+        }
+        return pgDb.hasPendingWrites();
+      };
+
+      const executeFlush = (): Promise<void> => {
+        if (pgDb.flushRequestWrites) {
+          return pgDb.flushRequestWrites();
+        }
+        return pgDb.flush();
+      };
+
       const flushThen = (sendFn: () => Response): Response => {
-        if (flushing || !pgDb.hasPendingWrites()) {
+        if (flushing || !shouldFlushForRequest()) {
           return sendFn();
         }
         flushing = true;
-        void pgDb
-          .flush()
+        void executeFlush()
           .then(() => {
             if (!res.headersSent) sendFn();
           })
@@ -160,8 +183,9 @@ export function createFocusAppWithStore(
             if (!res.headersSent) {
               structuredLog('error', 'pg_flush_failed', {
                 path: req.path,
-                error: err instanceof Error ? err.message : 'PostgreSQL commit failed.',
+                error: err instanceof Error ? redactPostgresUri(err.message) : 'PostgreSQL commit failed.',
               });
+              res.removeHeader('Content-Disposition');
               res.status(503);
               origJson({
                 error: 'PERSISTENCE_UNAVAILABLE',
@@ -173,7 +197,11 @@ export function createFocusAppWithStore(
       };
       res.json = ((body?: unknown) => flushThen(() => origJson(body))) as Response['json'];
       res.send = ((body?: unknown) => flushThen(() => origSend(body))) as Response['send'];
-      next();
+      if (pgDb.runWithRequestContext) {
+        pgDb.runWithRequestContext(() => next());
+      } else {
+        next();
+      }
     });
   }
 
@@ -2440,7 +2468,11 @@ export function createFocusAppWithStore(
           markExported,
         });
         if (pgDb) {
-          await pgDb.flush();
+          if (pgDb.flushRequestWrites) {
+            await pgDb.flushRequestWrites();
+          } else {
+            await pgDb.flush();
+          }
         }
         res.setHeader('Content-Type', exported.contentType);
         res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
@@ -2533,6 +2565,7 @@ export function createFocusAppWithStore(
 
 async function startServer() {
   assertAuthConfiguration();
+  resolveTrustProxyHops();
 
   const PORT = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';

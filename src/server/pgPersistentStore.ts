@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -116,9 +117,28 @@ export interface PostgresJsonDatabase<TState> extends PersistentStateStore<TStat
   restoreBackup(backupFilename: string, expectedSha256?: string): Promise<RestoreBackupResult>;
   flush(): Promise<void>;
   hasPendingWrites(): boolean;
+  runWithRequestContext?<T>(fn: () => T): T;
+  hasRequestPendingWrites?(): boolean;
+  flushRequestWrites?(): Promise<void>;
   ping(): Promise<PostgresDatabaseHealth>;
   close(): Promise<void>;
 }
+
+export type PostgresPoolLike = {
+  connect(): Promise<{
+    query<T extends pg.QueryResultRow = pg.QueryResultRow>(
+      text: string,
+      values?: unknown[]
+    ): Promise<pg.QueryResult<T>>;
+    release(err?: Error | boolean): void;
+  }>;
+  query<T extends pg.QueryResultRow = pg.QueryResultRow>(
+    text: string,
+    values?: unknown[]
+  ): Promise<pg.QueryResult<T>>;
+  end(): Promise<void>;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+};
 
 function sha256Hex(content: string | Buffer): string {
   return crypto.createHash('sha256').update(content).digest('hex');
@@ -171,6 +191,7 @@ export async function createPostgresFocusDatabase<TState>(params: {
   stateKey?: string;
   backupDir?: string;
   env?: NodeJS.ProcessEnv;
+  poolFactory?: (config: pg.PoolConfig) => PostgresPoolLike;
 }): Promise<PostgresJsonDatabase<TState>> {
   const env = params.env ?? process.env;
   const trimmedUri = params.connectionString.trim();
@@ -187,24 +208,73 @@ export async function createPostgresFocusDatabase<TState>(params: {
   );
   const ssl = resolvePostgresSslConfig(trimmedUri, env);
 
-  const pool = new pg.Pool({
+  const poolConfig: pg.PoolConfig = {
     connectionString: trimmedUri,
     max: Math.max(2, Math.min(20, Number(env.DATABASE_POOL_MAX) || 10)),
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: Math.max(3_000, Number(env.DATABASE_CONNECT_TIMEOUT_MS) || 10_000),
     ssl,
-  });
-  pool.on('error', () => undefined);
+  };
+  const pool: PostgresPoolLike = params.poolFactory
+    ? params.poolFactory(poolConfig)
+    : new pg.Pool(poolConfig);
+  pool.on?.('error', () => undefined);
 
   let mode: 'rpc' | 'table' = 'table';
-  let state: TState;
-  let revision = 0;
+  let committedState: TState;
+  let committedRevision = 0;
   let persistedRevision = 0;
+  let stagedState: TState;
+  let stagedRevision = 0;
   let pendingWriteCount = 0;
-  let persistTail: Promise<void> = Promise.resolve();
-  let txTail: Promise<void> = Promise.resolve();
-  let lastPersistError: Error | null = null;
   let closed = false;
+
+  interface RequestWriteContext {
+    persistPromises: Promise<void>[];
+    firstError: Error | null;
+  }
+  const requestWriteAls = new AsyncLocalStorage<RequestWriteContext>();
+
+  const trackRequestWrite = (reqCtx: RequestWriteContext | undefined, promise: Promise<void>) => {
+    if (!reqCtx) return;
+    reqCtx.persistPromises.push(promise);
+    void promise.catch((err) => {
+      if (!reqCtx.firstError) {
+        reqCtx.firstError = err instanceof Error ? err : new Error('PostgreSQL write failed.');
+      }
+    });
+  };
+
+  interface SyncWriteJob {
+    id: number;
+    parentId: number | null;
+    snapshot: TState;
+    inRequestContext: boolean;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }
+
+  interface TxWriteJob<TResult> {
+    id: number;
+    prepare: (
+      committed: TState
+    ) =>
+      | Promise<{ snapshot: TState; buildResult: (nextRev: number) => TResult }>
+      | { snapshot: TState; buildResult: (nextRev: number) => TResult };
+    resolve: (val: TResult) => void;
+    reject: (err: unknown) => void;
+    resolvePersist: () => void;
+    rejectPersist: (err: Error) => void;
+  }
+
+  let nextOpId = 1;
+  let currentStagedTailId: number | null = null;
+  const failedChainIds = new Map<number, Error>();
+  const syncJobs: SyncWriteJob[] = [];
+  const txJobs: TxWriteJob<unknown>[] = [];
+  const unobservedSyncFailures: Error[] = [];
+  let draining = false;
+  let drainPromise: Promise<void> | null = null;
 
   const detectModeAndHydrate = async (): Promise<void> => {
     const client = await pool.connect();
@@ -235,18 +305,20 @@ export async function createPostgresFocusDatabase<TState>(params: {
         ]);
 
         if (res.rows.length > 0 && res.rows[0]?.state_payload) {
-          state = res.rows[0].state_payload;
-          revision = Number(res.rows[0].state_revision) || 1;
-          persistedRevision = revision;
+          committedState = res.rows[0].state_payload;
+          committedRevision = Number(res.rows[0].state_revision) || 1;
+          persistedRevision = committedRevision;
         } else {
-          state = params.createInitialState();
+          committedState = params.createInitialState();
           const saved = await client.query<{ next_revision: string | number }>(
             'SELECT next_revision FROM public.runtime_app_state_save($1, $2, $3::jsonb)',
-            [stateKey, 0, JSON.stringify(state)]
+            [stateKey, 0, JSON.stringify(committedState)]
           );
-          revision = Number(saved.rows[0]?.next_revision) || 1;
-          persistedRevision = revision;
+          committedRevision = Number(saved.rows[0]?.next_revision) || 1;
+          persistedRevision = committedRevision;
         }
+        stagedState = committedState;
+        stagedRevision = committedRevision;
         return;
       }
 
@@ -285,11 +357,11 @@ export async function createPostgresFocusDatabase<TState>(params: {
         [stateKey]
       );
       if (existing.rows.length > 0 && existing.rows[0]?.payload) {
-        state = existing.rows[0].payload;
-        revision = Number(existing.rows[0].revision) || 1;
-        persistedRevision = revision;
+        committedState = existing.rows[0].payload;
+        committedRevision = Number(existing.rows[0].revision) || 1;
+        persistedRevision = committedRevision;
       } else {
-        state = params.createInitialState();
+        committedState = params.createInitialState();
         await client.query('BEGIN');
         try {
           await client.query(
@@ -301,16 +373,16 @@ export async function createPostgresFocusDatabase<TState>(params: {
             [stateKey]
           );
           if (checkAgain.rows.length > 0 && checkAgain.rows[0]?.payload) {
-            state = checkAgain.rows[0].payload;
-            revision = Number(checkAgain.rows[0].revision) || 1;
-            persistedRevision = revision;
+            committedState = checkAgain.rows[0].payload;
+            committedRevision = Number(checkAgain.rows[0].revision) || 1;
+            persistedRevision = committedRevision;
           } else {
             await client.query(
               `INSERT INTO public.focus_runtime_state (state_key, revision, payload, updated_at)
                VALUES ($1, 1, $2::jsonb, NOW())`,
-              [stateKey, JSON.stringify(state)]
+              [stateKey, JSON.stringify(committedState)]
             );
-            revision = 1;
+            committedRevision = 1;
             persistedRevision = 1;
           }
           await client.query('COMMIT');
@@ -319,6 +391,8 @@ export async function createPostgresFocusDatabase<TState>(params: {
           throw err;
         }
       }
+      stagedState = committedState;
+      stagedRevision = committedRevision;
     } finally {
       client.release();
     }
@@ -332,7 +406,7 @@ export async function createPostgresFocusDatabase<TState>(params: {
     throw new Error(`PostgreSQL initialization error: ${msg}`);
   }
 
-  const persistSnapshotToPg = async (snapshot: TState): Promise<void> => {
+  const persistSnapshotToPg = async (snapshot: TState): Promise<number> => {
     if (closed) {
       throw new Error('Cannot write to PostgreSQL store after shutdown.');
     }
@@ -386,62 +460,255 @@ export async function createPostgresFocusDatabase<TState>(params: {
           throw err;
         }
       }
-      lastPersistError = null;
+      return persistedRevision;
     } catch (err) {
       const safeErr = new Error(
         err instanceof Error ? redactPostgresUri(err.message) : 'PostgreSQL write failed.'
       );
-      lastPersistError = safeErr;
       throw safeErr;
     } finally {
       client.release();
     }
   };
 
-  const enqueuePersist = (snapshot: TState): Promise<void> => {
-    pendingWriteCount += 1;
-    const job = persistTail.then(() => persistSnapshotToPg(snapshot));
-    persistTail = job.catch(() => undefined);
-    return job.finally(() => {
-      pendingWriteCount = Math.max(0, pendingWriteCount - 1);
-    });
+  const resetStagedToCommittedIfIdle = () => {
+    if (syncJobs.length === 0) {
+      stagedState = committedState;
+      stagedRevision = committedRevision;
+      currentStagedTailId = null;
+      failedChainIds.clear();
+    }
   };
 
-  const commitState = (nextState: TState): Promise<void> => {
-    const snapshot = structuredClone(nextState);
-    state = snapshot;
-    revision += 1;
-    return enqueuePersist(snapshot);
+  const drainLoop = async (): Promise<void> => {
+    try {
+      while (syncJobs.length > 0 || txJobs.length > 0) {
+        while (syncJobs.length > 0) {
+          const job = syncJobs[0]!;
+          const upstreamErr =
+            job.parentId !== null ? failedChainIds.get(job.parentId) : undefined;
+
+          if (upstreamErr) {
+            failedChainIds.set(job.id, upstreamErr);
+            syncJobs.shift();
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            resetStagedToCommittedIfIdle();
+            if (!job.inRequestContext) {
+              unobservedSyncFailures.push(upstreamErr);
+            }
+            job.reject(upstreamErr);
+            continue;
+          }
+
+          try {
+            const nextRev = await persistSnapshotToPg(job.snapshot);
+            committedState = job.snapshot;
+            committedRevision = nextRev;
+            syncJobs.shift();
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            resetStagedToCommittedIfIdle();
+            job.resolve();
+          } catch (err) {
+            const safeErr =
+              err instanceof Error ? err : new Error('PostgreSQL write failed.');
+            failedChainIds.set(job.id, safeErr);
+            syncJobs.shift();
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            resetStagedToCommittedIfIdle();
+            if (!job.inRequestContext) {
+              unobservedSyncFailures.push(safeErr);
+            }
+            job.reject(safeErr);
+          }
+        }
+
+        if (syncJobs.length === 0 && txJobs.length > 0) {
+          const tx = txJobs.shift()!;
+          let prepared: {
+            snapshot: TState;
+            buildResult: (nextRev: number) => unknown;
+          };
+          const opSeqBeforePrepare = nextOpId;
+          try {
+            prepared = await tx.prepare(committedState);
+          } catch (mutatorErr) {
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            resetStagedToCommittedIfIdle();
+            // Business/validation error inside mutator did not fail PG persistence
+            tx.resolvePersist();
+            tx.reject(mutatorErr);
+            continue;
+          }
+
+          if (nextOpId !== opSeqBeforePrepare) {
+            const conflictErr = new Error(
+              'Concurrent synchronous state mutation occurred during async transaction.'
+            );
+            failedChainIds.set(tx.id, conflictErr);
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            tx.rejectPersist(conflictErr);
+            tx.reject(conflictErr);
+            continue;
+          }
+
+          const snapshot = structuredClone(prepared.snapshot);
+          stagedState = snapshot;
+          stagedRevision = committedRevision + 1;
+          currentStagedTailId = tx.id;
+
+          try {
+            const nextRev = await persistSnapshotToPg(snapshot);
+            committedState = snapshot;
+            committedRevision = nextRev;
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            resetStagedToCommittedIfIdle();
+            tx.resolvePersist();
+            tx.resolve(prepared.buildResult(nextRev));
+          } catch (err) {
+            const safeErr =
+              err instanceof Error ? err : new Error('PostgreSQL write failed.');
+            failedChainIds.set(tx.id, safeErr);
+            pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+            resetStagedToCommittedIfIdle();
+            tx.rejectPersist(safeErr);
+            tx.reject(safeErr);
+          }
+        }
+      }
+    } finally {
+      draining = false;
+      drainPromise = null;
+    }
+  };
+
+  const ensureDrain = (): Promise<void> => {
+    if (!draining) {
+      draining = true;
+      drainPromise = drainLoop();
+    }
+    return drainPromise!;
   };
 
   const updateSync = <TResult>(mutator: (draft: TState) => TResult): TResult => {
-    const draft = structuredClone(state);
+    if (closed) {
+      throw new Error('Cannot write to PostgreSQL store after shutdown.');
+    }
+    const draft = structuredClone(stagedState);
     const result = mutator(draft);
-    // Keep async chain handled; errors are captured in lastPersistError and surfaced in flush()
-    void commitState(draft).catch(() => undefined);
+    const snapshot = structuredClone(draft);
+    stagedState = snapshot;
+    stagedRevision += 1;
+
+    const opId = nextOpId++;
+    const parentId = currentStagedTailId;
+    currentStagedTailId = opId;
+
+    const reqCtx = requestWriteAls.getStore();
+    let resolveJob!: () => void;
+    let rejectJob!: (err: Error) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveJob = resolve;
+      rejectJob = reject;
+    });
+    promise.catch(() => undefined);
+
+    trackRequestWrite(reqCtx, promise);
+
+    syncJobs.push({
+      id: opId,
+      parentId,
+      snapshot,
+      inRequestContext: Boolean(reqCtx),
+      resolve: resolveJob,
+      reject: rejectJob,
+    });
+    pendingWriteCount += 1;
+    void ensureDrain();
     return result;
+  };
+
+  const enqueueTx = <TResult>(
+    prepare: (
+      committed: TState
+    ) =>
+      | Promise<{ snapshot: TState; buildResult: (nextRev: number) => TResult }>
+      | { snapshot: TState; buildResult: (nextRev: number) => TResult }
+  ): Promise<TResult> => {
+    if (closed) {
+      return Promise.reject(new Error('Cannot write to PostgreSQL store after shutdown.'));
+    }
+
+    const txId = nextOpId++;
+    const reqCtx = requestWriteAls.getStore();
+    let resolvePersist!: () => void;
+    let rejectPersist!: (err: Error) => void;
+    const persistPromise = new Promise<void>((resolve, reject) => {
+      resolvePersist = resolve;
+      rejectPersist = reject;
+    });
+    persistPromise.catch(() => undefined);
+    trackRequestWrite(reqCtx, persistPromise);
+
+    return new Promise<TResult>((resolve, reject) => {
+      txJobs.push({
+        id: txId,
+        prepare: prepare as TxWriteJob<unknown>['prepare'],
+        resolve: resolve as (val: unknown) => void,
+        reject,
+        resolvePersist,
+        rejectPersist,
+      });
+      pendingWriteCount += 1;
+      void ensureDrain();
+    });
   };
 
   const transact = <TResult>(
     mutator: (draft: TState) => TResult | Promise<TResult>
   ): Promise<TResult> => {
-    const run = txTail.then(async () => {
-      const draft = structuredClone(state);
+    return enqueueTx(async (committed) => {
+      const draft = structuredClone(committed);
       const result = await mutator(draft);
-      await commitState(draft);
-      return result;
+      return {
+        snapshot: draft,
+        buildResult: () => result,
+      };
     });
-    txTail = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
   };
 
   const flush = async (): Promise<void> => {
-    await persistTail;
-    if (lastPersistError) {
-      throw lastPersistError;
+    while (drainPromise || syncJobs.length > 0 || txJobs.length > 0) {
+      await ensureDrain();
+    }
+    if (unobservedSyncFailures.length > 0) {
+      const firstError = unobservedSyncFailures[0]!;
+      unobservedSyncFailures.length = 0;
+      throw firstError;
+    }
+  };
+
+  const runWithRequestContext = <T>(fn: () => T): T => {
+    return requestWriteAls.run({ persistPromises: [], firstError: null }, fn);
+  };
+
+  const hasRequestPendingWrites = (): boolean => {
+    const reqCtx = requestWriteAls.getStore();
+    if (!reqCtx) return pendingWriteCount > 0;
+    return reqCtx.firstError !== null || reqCtx.persistPromises.length > 0;
+  };
+
+  const flushRequestWrites = async (): Promise<void> => {
+    const reqCtx = requestWriteAls.getStore();
+    if (!reqCtx) {
+      await flush();
+      return;
+    }
+    while (reqCtx.persistPromises.length > 0) {
+      const batch = reqCtx.persistPromises.splice(0, reqCtx.persistPromises.length);
+      await Promise.all(batch);
+    }
+    if (reqCtx.firstError) {
+      throw reqCtx.firstError;
     }
   };
 
@@ -469,7 +736,7 @@ export async function createPostgresFocusDatabase<TState>(params: {
         mode,
         latencyMs: Date.now() - started,
         migrationVersion,
-        revision,
+        revision: committedRevision,
       };
     } catch (err) {
       return {
@@ -478,25 +745,29 @@ export async function createPostgresFocusDatabase<TState>(params: {
         mode,
         latencyMs: Date.now() - started,
         migrationVersion: null,
-        revision,
+        revision: committedRevision,
         error: err instanceof Error ? redactPostgresUri(err.message) : 'PostgreSQL health check failed.',
       };
     }
   };
 
-  const createBackup = (label?: string): BackupSnapshotResult => {
+  const createBackupFromSnapshot = (
+    label: string | undefined,
+    snapshotState: TState,
+    snapshotRevision: number
+  ): BackupSnapshotResult => {
     fs.mkdirSync(backupsDir, { recursive: true });
     const createdAt = new Date().toISOString();
     const safeLabel = (label ?? 'pg-snapshot').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'snapshot';
     const backupId = `bkp-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const filename = `${backupId}-${safeLabel}.json`;
     const absolutePath = resolveConfinedPath(backupsDir, filename);
-    const payload = JSON.stringify(state, null, 2);
+    const payload = JSON.stringify(snapshotState, null, 2);
     atomicWriteFile(absolutePath, payload);
     const sha256 = sha256Hex(payload);
     atomicWriteFile(
       resolveConfinedPath(backupsDir, `${filename}.sha256`),
-      JSON.stringify({ backupId, filename, createdAt, revision, sha256 }, null, 2)
+      JSON.stringify({ backupId, filename, createdAt, revision: snapshotRevision, sha256 }, null, 2)
     );
     return {
       backupId,
@@ -505,8 +776,12 @@ export async function createPostgresFocusDatabase<TState>(params: {
       createdAt,
       sizeBytes: Buffer.byteLength(payload, 'utf8'),
       sha256,
-      revision,
+      revision: snapshotRevision,
     };
+  };
+
+  const createBackup = (label?: string): BackupSnapshotResult => {
+    return createBackupFromSnapshot(label, stagedState, stagedRevision);
   };
 
   const verifyBackup = (
@@ -570,26 +845,16 @@ export async function createPostgresFocusDatabase<TState>(params: {
     const raw = fs.readFileSync(targetPath, 'utf8');
     const parsedState = JSON.parse(raw) as TState;
 
-    const run = txTail.then(async (): Promise<RestoreBackupResult> => {
-      // Wait for any already-queued writes before taking pre-restore backup and overwriting PG state
-      await persistTail;
-      createBackup('pre-restore');
-      const prevState = state;
-      const prevRevision = revision;
-      try {
-        await commitState(parsedState);
-        return { restoredRevision: revision, sha256: verifiedSha256 };
-      } catch (err) {
-        state = prevState;
-        revision = prevRevision;
-        throw err;
-      }
+    return enqueueTx((committed) => {
+      createBackupFromSnapshot('pre-restore', committed, committedRevision);
+      return {
+        snapshot: structuredClone(parsedState),
+        buildResult: (nextRev) => ({
+          restoredRevision: nextRev,
+          sha256: verifiedSha256,
+        }),
+      };
     });
-    txTail = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
   };
 
   const listBackups = () => {
@@ -610,7 +875,9 @@ export async function createPostgresFocusDatabase<TState>(params: {
 
   const close = async (): Promise<void> => {
     try {
-      await persistTail;
+      while (drainPromise || syncJobs.length > 0 || txJobs.length > 0) {
+        await ensureDrain();
+      }
     } finally {
       closed = true;
       await pool.end();
@@ -619,10 +886,10 @@ export async function createPostgresFocusDatabase<TState>(params: {
 
   return {
     engine: 'postgresql',
-    read: () => state,
+    read: () => stagedState,
     update: updateSync,
     transact,
-    getRevision: () => revision,
+    getRevision: () => stagedRevision,
     getFilePath: () => `postgresql://${mode}:${stateKey}`,
     createBackup,
     verifyBackup,
@@ -630,6 +897,9 @@ export async function createPostgresFocusDatabase<TState>(params: {
     listBackups,
     flush,
     hasPendingWrites: () => pendingWriteCount > 0,
+    runWithRequestContext,
+    hasRequestPendingWrites,
+    flushRequestWrites,
     ping,
     close,
   };
