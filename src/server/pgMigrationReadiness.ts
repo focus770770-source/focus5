@@ -18,7 +18,10 @@ export interface PostgresMigrationReadinessReport {
   readonly generatedAt: string;
   readonly readyForDryRunImport: boolean;
   readonly databaseUrlConfigured: boolean;
-  readonly currentStorageEngine: 'json_file_store' | 'postgresql_configured_not_switched';
+  readonly currentStorageEngine:
+    | 'json_file_store'
+    | 'postgresql_configured_not_switched'
+    | 'postgresql_active';
   readonly migrationFilesFound: string[];
   readonly rowCounts: {
     organizations: number;
@@ -42,16 +45,23 @@ export interface PostgresMigrationReadinessReport {
 
 export function inspectPostgresMigrationReadiness(
   db: FocusDatabaseSchema,
-  migrationsDir = path.resolve(process.cwd(), 'migrations')
+  migrationsDir = path.resolve(process.cwd(), 'migrations'),
+  options?: { activePostgresRuntime?: boolean }
 ): PostgresMigrationReadinessReport {
   const issues: MigrationIntegrityIssue[] = [];
   const migrationFilesFound: string[] = [];
 
+  if (fs.existsSync(migrationsDir)) {
+    const discovered = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => /^\d+_.*\.sql$/i.test(f))
+      .sort((a, b) => a.localeCompare(b));
+    migrationFilesFound.push(...discovered);
+  }
+
   for (const requiredFile of ['001_initial_enterprise_schema.sql', '002_row_level_security.sql']) {
     const full = path.join(migrationsDir, requiredFile);
-    if (fs.existsSync(full)) {
-      migrationFilesFound.push(requiredFile);
-    } else {
+    if (!fs.existsSync(full)) {
       issues.push({
         severity: 'error',
         category: 'missing_migration_file',
@@ -158,14 +168,17 @@ export function inspectPostgresMigrationReadiness(
 
   const hasErrors = issues.some((i) => i.severity === 'error');
   const databaseUrlConfigured = Boolean(process.env.DATABASE_URL?.trim());
+  const currentStorageEngine = options?.activePostgresRuntime
+    ? 'postgresql_active'
+    : databaseUrlConfigured
+    ? 'postgresql_configured_not_switched'
+    : 'json_file_store';
 
   return {
     generatedAt: new Date().toISOString(),
     readyForDryRunImport: !hasErrors,
     databaseUrlConfigured,
-    currentStorageEngine: databaseUrlConfigured
-      ? 'postgresql_configured_not_switched'
-      : 'json_file_store',
+    currentStorageEngine,
     migrationFilesFound,
     rowCounts: {
       organizations: db.organizations.length,

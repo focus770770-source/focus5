@@ -504,15 +504,36 @@ BEGIN
     clock_timestamp() - INTERVAL '90 minutes', 't2b1-owner-b', 'Owner B', clock_timestamp() - INTERVAL '25 hours 30 minutes'
   );
 
-  -- Case C on Org B: Payment timestamp is 1 second AFTER expires_at, even though server_now is within 1h grace -> MUST FAIL
+  -- Case C on isolated Org C / Sub C: Payment timestamp is 1 second AFTER expires_at, even though server_now is within 1h grace -> MUST FAIL
+  INSERT INTO public.organizations (
+    id, name, slug, domain, subscription_plan, subscription_status, seat_limit, monthly_price_estimate
+  ) VALUES (
+    't2b1-org-c', 'Stage2B1 Tenant C', 't2b1-org-c', 'work', 'FOCUS Starter', 'active', 25, 199.00
+  );
+
+  INSERT INTO public.subscriptions (
+    id, organization_id, plan_tier, plan_name, status, payment_status, billing_cycle,
+    seat_limit, included_seats, additional_purchased_seats, monthly_price_usd, contract_price_usd,
+    start_date, end_date, pending_upgrade
+  ) VALUES (
+    't2b1-sub-c', 't2b1-org-c', 'starter', 'FOCUS Starter', 'active', 'paid', 'monthly',
+    25, 25, 0, 199.00, 199.00, NOW() - INTERVAL '15 days', NOW() + INTERVAL '15 days',
+    jsonb_build_object(
+      'id', 'chk-t2b1-postexp-pay',
+      'targetPlanTier', 'starter',
+      'status', 'pending_payment',
+      'expiresAt', to_char((clock_timestamp() - INTERVAL '20 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+    )
+  );
+
   INSERT INTO public.billing_checkout_intents (
     id, organization_id, subscription_id, intent_kind, provider,
     target_plan_tier, billing_cycle, requested_seat_limit, additional_seats,
     expected_amount_usd, currency, status, expires_at, requested_by_id, requested_by_name, created_at
   ) VALUES (
-    'chk-t2b1-postexp-pay', 't2b1-org-b', 't2b1-sub-b', 'renewal', 'stripe',
+    'chk-t2b1-postexp-pay', 't2b1-org-c', 't2b1-sub-c', 'renewal', 'stripe',
     'starter', 'monthly', 25, 0, 199.00, 'USD', 'pending_payment',
-    clock_timestamp() - INTERVAL '20 minutes', 't2b1-owner-b', 'Owner B', clock_timestamp() - INTERVAL '24 hours 20 minutes'
+    clock_timestamp() - INTERVAL '20 minutes', 't2b1-owner-c', 'Owner C', clock_timestamp() - INTERVAL '24 hours 20 minutes'
   );
 END $$;
 
@@ -548,10 +569,10 @@ BEGIN
   END;
 
   -- Event occurred 1 second AFTER expires_at even within 1h delivery grace -> FAILS CLOSED
-  PERFORM * FROM public.billing_claim_webhook_event('whk-t2b1-10', 'stripe', 'evt_t2b1_postexp_pay', 'payment.succeeded', 't2b1-org-b', repeat('4', 64));
+  PERFORM * FROM public.billing_claim_webhook_event('whk-t2b1-10', 'stripe', 'evt_t2b1_postexp_pay', 'payment.succeeded', 't2b1-org-c', repeat('4', 64));
   BEGIN
     PERFORM * FROM public.billing_apply_verified_webhook_outcome_v2(
-      'stripe', 'evt_t2b1_postexp_pay', 'payment.succeeded', 't2b1-org-b',
+      'stripe', 'evt_t2b1_postexp_pay', 'payment.succeeded', 't2b1-org-c',
       'pay-t2b1-10', 199.00, 'USD', 'tx_postexp_10', 'INV-T2B1-10', NULL, NULL, NULL, NULL,
       clock_timestamp() - INTERVAL '19 minutes 59 seconds', 'monthly', 'starter', NULL, NULL, 'chk-t2b1-postexp-pay', FALSE, FALSE
     );
@@ -2543,3 +2564,60 @@ END $$;
 
 ROLLBACK;
 
+-- ============================================================================
+-- TEST GROUP 10: Migration 014 Read-Only subscription_payments Dedup &
+--                Migration 015 Hardened runtime_app_state Isolation
+-- ============================================================================
+BEGIN;
+
+RESET ROLE;
+SET LOCAL ROLE focus_migrator;
+DO $$
+DECLARE
+  v_rev BIGINT;
+BEGIN
+  IF has_table_privilege('focus_definer', 'public.subscription_payments', 'UPDATE')
+     OR has_table_privilege('focus_definer', 'public.subscription_payments', 'DELETE')
+     OR has_table_privilege('focus_app_runtime', 'public.subscription_payments', 'UPDATE')
+     OR has_table_privilege('focus_webhook_runtime', 'public.subscription_payments', 'UPDATE') THEN
+    RAISE EXCEPTION 'T10.1 FAILED: UPDATE/DELETE privilege leaked on public.subscription_payments';
+  END IF;
+
+  IF has_table_privilege('focus_app_runtime', 'public.focus_runtime_state', 'SELECT')
+     OR has_table_privilege('focus_app_runtime', 'public.focus_runtime_state', 'INSERT')
+     OR has_table_privilege('focus_app_runtime', 'public.focus_runtime_state', 'UPDATE') THEN
+    RAISE EXCEPTION 'T10.2 FAILED: focus_app_runtime holds direct privilege on public.focus_runtime_state';
+  END IF;
+
+  SELECT next_revision INTO v_rev FROM public.runtime_app_state_save('t10_test_key', 0, '{"ok":true}'::jsonb);
+  RAISE EXCEPTION 'T10.3 FAILED: focus_migrator unexpectedly executed runtime_app_state_save';
+EXCEPTION
+  WHEN insufficient_privilege THEN NULL;
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE focus_app_runtime;
+DO $$
+DECLARE
+  v_saved RECORD;
+  v_loaded RECORD;
+BEGIN
+  SELECT * INTO v_saved FROM public.runtime_app_state_save('t10_runtime_key', 0, '{"step":1}'::jsonb);
+  IF v_saved.next_revision <> 1 THEN
+    RAISE EXCEPTION 'T10.4a FAILED: unexpected initial revision %', v_saved.next_revision;
+  END IF;
+
+  SELECT * INTO v_loaded FROM public.runtime_app_state_load('t10_runtime_key');
+  IF v_loaded.state_revision <> 1 OR (v_loaded.state_payload->>'step')::INT <> 1 THEN
+    RAISE EXCEPTION 'T10.4b FAILED: runtime_app_state_load mismatch';
+  END IF;
+
+  BEGIN
+    PERFORM * FROM public.runtime_app_state_save('t10_runtime_key', 99, '{"step":2}'::jsonb);
+    RAISE EXCEPTION 'T10.4c FAILED: stale expected_revision was not rejected';
+  EXCEPTION
+    WHEN serialization_failure THEN NULL;
+  END;
+END $$;
+
+ROLLBACK;

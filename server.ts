@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
@@ -18,9 +19,14 @@ import {
   verifyPaymentWebhookSignature,
   type PaymentProviderId,
 } from './src/server/paymentGateway.ts';
-import { createJsonFileDatabase } from './src/server/persistentStore.ts';
+import {
+  createPostgresFocusDatabase,
+  redactPostgresUri,
+  type PostgresJsonDatabase,
+} from './src/server/pgPersistentStore.ts';
+import { createJsonFileDatabase, type JsonFileDatabase } from './src/server/persistentStore.ts';
 import { createInitialFocusDatabase } from './src/server/seedData.ts';
-import type { AppRole } from './src/server/types.ts';
+import type { AppRole, FocusDatabaseSchema } from './src/server/types.ts';
 
 interface AuthedRequest extends Request {
   rawBody?: Buffer;
@@ -82,21 +88,39 @@ function extractHostFromHeaderUrl(rawUrl: string | undefined): string | null {
   }
 }
 
+export interface FocusAppOptions {
+  emailDispatcher?: (params: {
+    to: string;
+    type: TransactionalEmailType;
+    variables: Record<string, string>;
+  }) => Promise<EmailDeliveryResult>;
+}
+
+function isPostgresStore(
+  db: JsonFileDatabase<FocusDatabaseSchema> | PostgresJsonDatabase<FocusDatabaseSchema>
+): db is PostgresJsonDatabase<FocusDatabaseSchema> {
+  return 'engine' in db && db.engine === 'postgresql';
+}
+
 export function createFocusApp(
   customDbPath?: string,
-  options?: {
-    emailDispatcher?: (params: {
-      to: string;
-      type: TransactionalEmailType;
-      variables: Record<string, string>;
-    }) => Promise<EmailDeliveryResult>;
-  }
+  options?: FocusAppOptions
 ) {
   assertAuthConfiguration();
 
   const dbPath =
     customDbPath ?? path.resolve(process.cwd(), 'data', 'focus-rewards-db.json');
   const db = createJsonFileDatabase(dbPath, createInitialFocusDatabase);
+  return createFocusAppWithStore(db, options);
+}
+
+export function createFocusAppWithStore(
+  db: JsonFileDatabase<FocusDatabaseSchema> | PostgresJsonDatabase<FocusDatabaseSchema>,
+  options?: FocusAppOptions
+) {
+  assertAuthConfiguration();
+
+  const pgDb = isPostgresStore(db) ? db : null;
   const service = new FocusBackendService(db, { emailDispatcher: options?.emailDispatcher });
   const bonusService = new BonusBackendService(db);
 
@@ -114,6 +138,45 @@ export function createFocusApp(
   app.locals.focusService = service;
   app.locals.bonusService = bonusService;
   app.locals.focusDb = db;
+  app.locals.pgDb = pgDb;
+
+  // Ensure PostgreSQL-backed writes commit durably before mutation JSON responses flush
+  if (pgDb) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const method = req.method.toUpperCase();
+      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+        next();
+        return;
+      }
+      const origJson = res.json.bind(res);
+      let flushing = false;
+      res.json = ((body?: unknown) => {
+        if (flushing || !pgDb.hasPendingWrites()) {
+          return origJson(body);
+        }
+        flushing = true;
+        void pgDb
+          .flush()
+          .then(() => {
+            if (!res.headersSent) origJson(body);
+          })
+          .catch((err) => {
+            if (!res.headersSent) {
+              structuredLog('error', 'pg_flush_failed', {
+                path: req.path,
+                error: err instanceof Error ? err.message : 'PostgreSQL commit failed.',
+              });
+              res.status(503).json({
+                error: 'PERSISTENCE_UNAVAILABLE',
+                message: 'Failed to persist changes to database.',
+              });
+            }
+          });
+        return res;
+      }) as Response['json'];
+      next();
+    });
+  }
 
   const isHttpsRequest = (req: Request): boolean => {
     const proto = req.headers['x-forwarded-proto'];
@@ -321,16 +384,60 @@ export function createFocusApp(
     res.json({ ok: true, service: 'focus-rewards-api', timestamp: new Date().toISOString() });
   });
 
-  app.get('/api/health/ready', (_req: Request, res: Response) => {
+  app.get('/api/health/ready', async (_req: Request, res: Response) => {
     try {
       const state = db.read();
       const paymentStatus = getPaymentGatewayStatus();
       const emailStatus = getEmailServiceStatus();
+      const setupRequired = !state.users.some((u) => u.role === 'platform:platform_admin');
+
+      if (pgDb) {
+        const pgHealth = await pgDb.ping();
+        if (!pgHealth.ok) {
+          res.status(503).json({
+            ok: false,
+            error: 'DATABASE_UNAVAILABLE',
+            message: 'PostgreSQL persistence layer is unavailable.',
+            storage: {
+              engine: 'postgresql',
+              mode: pgHealth.mode,
+              latencyMs: pgHealth.latencyMs,
+            },
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          service: 'focus-rewards-api',
+          timestamp: new Date().toISOString(),
+          uptimeSeconds: Math.round(process.uptime()),
+          setupRequired,
+          storage: {
+            engine: 'postgresql',
+            mode: pgHealth.mode,
+            latencyMs: pgHealth.latencyMs,
+            migrationVersion: pgHealth.migrationVersion,
+            revision: db.getRevision(),
+            organizationsCount: state.organizations.length,
+          },
+          integrations: {
+            paymentGatewayConfigured: paymentStatus.configured,
+            paymentProvider: paymentStatus.activeProvider,
+            paymentStrictMode: paymentStatus.strictMode,
+            emailProviderConfigured: emailStatus.configured,
+            emailProvider: emailStatus.provider,
+            appPublicUrlConfigured: emailStatus.appPublicUrlConfigured,
+          },
+        });
+        return;
+      }
+
       res.json({
         ok: true,
         service: 'focus-rewards-api',
         timestamp: new Date().toISOString(),
         uptimeSeconds: Math.round(process.uptime()),
+        setupRequired,
         storage: {
           engine: process.env.DATABASE_URL?.trim() ? 'json_with_pg_migration_ready' : 'json_file_store',
           revision: db.getRevision(),
@@ -339,8 +446,10 @@ export function createFocusApp(
         integrations: {
           paymentGatewayConfigured: paymentStatus.configured,
           paymentProvider: paymentStatus.activeProvider,
+          paymentStrictMode: paymentStatus.strictMode,
           emailProviderConfigured: emailStatus.configured,
           emailProvider: emailStatus.provider,
+          appPublicUrlConfigured: emailStatus.appPublicUrlConfigured,
         },
       });
     } catch {
@@ -2331,6 +2440,9 @@ export function createFocusApp(
           format,
           markExported,
         });
+        if (pgDb) {
+          await pgDb.flush();
+        }
         res.setHeader('Content-Type', exported.contentType);
         res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
         res.setHeader('X-Payroll-Batch-Id', exported.batchId);
@@ -2421,11 +2533,42 @@ export function createFocusApp(
 }
 
 async function startServer() {
+  assertAuthConfiguration();
+
   const PORT = Number(process.env.PORT) || 3000;
-  const app = createFocusApp();
+  const isProd = process.env.NODE_ENV === 'production';
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const allowJsonInProd = process.env.ALLOW_JSON_FILE_STORAGE === 'true';
+
+  if (isProd && !databaseUrl && !allowJsonInProd) {
+    throw new Error(
+      'Fatal production configuration error: DATABASE_URL is required when NODE_ENV=production (set ALLOW_JSON_FILE_STORAGE=true only for ephemeral smoke tests).'
+    );
+  }
+
+  let db: JsonFileDatabase<FocusDatabaseSchema> | PostgresJsonDatabase<FocusDatabaseSchema>;
+  let pgDb: PostgresJsonDatabase<FocusDatabaseSchema> | null = null;
+
+  if (databaseUrl && process.env.FORCE_JSON_FILE_STORAGE !== 'true') {
+    pgDb = await createPostgresFocusDatabase({
+      connectionString: databaseUrl,
+      createInitialState: createInitialFocusDatabase,
+    });
+    db = pgDb;
+  } else {
+    const dbPath = path.resolve(process.cwd(), 'data', 'focus-rewards-db.json');
+    db = createJsonFileDatabase(dbPath, createInitialFocusDatabase);
+  }
+
+  const app = createFocusAppWithStore(db);
+  if (pgDb) {
+    // Persist initial Root Owner / platform settings / plan catalog before accepting traffic
+    await pgDb.flush();
+  }
+
   const server = http.createServer(app);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
@@ -2455,16 +2598,31 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
+    const indexHtml = path.join(distPath, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      throw new Error(
+        'Fatal production startup error: dist/index.html is missing. Run `npm run build` before starting in production.'
+      );
+    }
     app.use(express.static(distPath));
     app.get(/^\/(?!api(?:\/|$)).*/, (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.sendFile(indexHtml);
     });
   }
+
+  const paymentStatus = getPaymentGatewayStatus();
+  const emailStatus = getEmailServiceStatus();
 
   server.listen(PORT, '0.0.0.0', () => {
     structuredLog('info', 'server_started', {
       port: PORT,
       nodeEnv: process.env.NODE_ENV ?? 'development',
+      storageEngine: pgDb ? 'postgresql' : 'json_file_store',
+      demoAuthEnabled: isDevPreviewAuthEnabled(),
+      emailConfigured: emailStatus.configured,
+      emailProvider: emailStatus.provider ?? 'none',
+      paymentConfigured: paymentStatus.configured,
+      paymentProvider: paymentStatus.activeProvider ?? 'none',
     });
   });
 
@@ -2473,6 +2631,9 @@ async function startServer() {
     intervalMs: 15 * 60 * 1000,
     onTick: async () => {
       const summary = await service.runMaintenanceSweep();
+      if (pgDb) {
+        await pgDb.flush();
+      }
       structuredLog('info', 'maintenance_sweep_completed', summary);
     },
   });
@@ -2481,8 +2642,16 @@ async function startServer() {
     structuredLog('info', 'server_shutdown_initiated', { signal });
     maintenanceJob.stop();
     server.close(() => {
-      structuredLog('info', 'server_shutdown_complete', { signal });
-      process.exit(0);
+      void (pgDb ? pgDb.close() : Promise.resolve())
+        .catch((err) => {
+          structuredLog('error', 'server_shutdown_db_close_failed', {
+            error: err instanceof Error ? redactPostgresUri(err.message) : 'Failed to close PostgreSQL pool.',
+          });
+        })
+        .finally(() => {
+          structuredLog('info', 'server_shutdown_complete', { signal });
+          process.exit(0);
+        });
     });
     setTimeout(() => process.exit(1), 10_000).unref();
   };
@@ -2494,5 +2663,11 @@ async function startServer() {
 // Start HTTP server only when executed directly (allows test imports of createFocusApp cleanly)
 const entryHref = process.argv[1] ? new URL(`file://${path.resolve(process.argv[1])}`).href : '';
 if (import.meta.url === entryHref) {
-  void startServer();
+  startServer().catch((err) => {
+    const safeMessage =
+      err instanceof Error ? redactPostgresUri(err.message) : 'Fatal server startup error.';
+    structuredLog('error', 'server_startup_failed', { error: safeMessage });
+    console.error(safeMessage);
+    process.exit(1);
+  });
 }

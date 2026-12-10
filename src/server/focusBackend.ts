@@ -19542,11 +19542,16 @@ export class FocusBackendService {
       (s) => !s.revokedAt && Date.parse(s.expiresAt) > nowMs
     ).length;
 
+    const activePostgresRuntime =
+      (this.store as { engine?: string }).engine === 'postgresql';
+
     return {
       generatedAt: new Date().toISOString(),
       storageRevision: this.store.getRevision(),
       backups: this.store.listBackups().slice(0, 15),
-      postgresMigration: inspectPostgresMigrationReadiness(db),
+      postgresMigration: inspectPostgresMigrationReadiness(db, undefined, {
+        activePostgresRuntime,
+      }),
       paymentGateway: getPaymentGatewayStatus(),
       emailService: getEmailServiceStatus(),
       auditIntegrity: verifyAuditChain(db.auditLogs),

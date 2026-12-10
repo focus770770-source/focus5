@@ -238,16 +238,18 @@ describe('Stage 2B.2 & Stage 2B.2.2 — Concurrency, Webhook Integrity, Migratio
       'Runner B must acquire advisory lock before reading schema_migrations'
     );
 
-    // Runner A applies 10, 11, 12, 13; Runner B waits on advisory lock and skips 1..13 cleanly
-    assert.deepEqual(resA.applied, [10, 11, 12, 13]);
+    // Runner A applies 10..15; Runner B waits on advisory lock and skips 1..15 cleanly
+    assert.deepEqual(resA.applied, [10, 11, 12, 13, 14, 15]);
     assert.deepEqual(resA.skipped, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert.deepEqual(resB.applied, []);
-    assert.deepEqual(resB.skipped, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.deepEqual(resB.skipped, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
     assert.equal(cluster.executionCounts.get(10), 1);
     assert.equal(cluster.executionCounts.get(11), 1);
     assert.equal(cluster.executionCounts.get(12), 1);
     assert.equal(cluster.executionCounts.get(13), 1);
+    assert.equal(cluster.executionCounts.get(14), 1);
+    assert.equal(cluster.executionCounts.get(15), 1);
     assert.equal(cluster.getLockHolder(), null, 'Advisory lock must be released cleanly');
     assert.equal(clientA.queryLog.at(-1), 'ADVISORY_UNLOCK');
     assert.equal(clientB.queryLog.at(-1), 'ADVISORY_UNLOCK');
@@ -280,7 +282,7 @@ describe('Stage 2B.2 & Stage 2B.2.2 — Concurrency, Webhook Integrity, Migratio
       migrationsDir: MIGRATIONS_DIR,
       log: () => true,
     });
-    assert.deepEqual(retryRes.applied, [12, 13]);
+    assert.deepEqual(retryRes.applied, [12, 13, 14, 15]);
     assert.deepEqual(retryRes.skipped, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
   });
 
@@ -402,7 +404,7 @@ describe('Stage 2B.2 & Stage 2B.2.2 — Concurrency, Webhook Integrity, Migratio
 
   it('05. Static AST/function-body audit of Migration 011 and Migration 012 confirms all P0/P1 remediations', () => {
     const fullPlan = buildMigrationExecutionPlan(MIGRATIONS_DIR);
-    assert.equal(fullPlan.length, 13);
+    assert.equal(fullPlan.length, 15);
 
     const sql012 = fs.readFileSync(
       path.join(MIGRATIONS_DIR, '012_stage2b2_remediation_hardening.sql'),
@@ -1244,10 +1246,10 @@ describe('Stage 2B.2 & Stage 2B.2.2 — Concurrency, Webhook Integrity, Migratio
     assert.ok(fs.existsSync(migration013Path), `Missing ${migration013File}`);
 
     const fullPlan = buildMigrationExecutionPlan(MIGRATIONS_DIR);
-    assert.equal(fullPlan.length, 13);
+    assert.equal(fullPlan.length, 15);
     assert.deepEqual(
       fullPlan.map((m) => m.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     );
     assert.equal(fullPlan[12]?.filename, migration013File);
     assert.equal(fullPlan[12]?.requires009TemporaryPolicyWrapper, false);
@@ -1747,6 +1749,52 @@ describe('Stage 2B.2 & Stage 2B.2.2 — Concurrency, Webhook Integrity, Migratio
     const negativeHits = scanPlpgsqlVariableColumnCollisions([syntheticSchemaSql, safeAliasedSyntheticFn]);
     assert.deepEqual(negativeHits, []);
   });
+
+  it('12. Migrations 014 & 015 remove FOR UPDATE on append-only subscription_payments, preserve webhook ACLs, and secure runtime_app_state', () => {
+    const sql014 = fs.readFileSync(
+      path.join(MIGRATIONS_DIR, '014_stage2b3_subscription_payments_readonly_dedup.sql'),
+      'utf8'
+    );
+    const sql012 = fs.readFileSync(
+      path.join(MIGRATIONS_DIR, '012_stage2b2_remediation_hardening.sql'),
+      'utf8'
+    );
+
+    const fn012 = extractFunctionBody(sql012, 'billing_apply_verified_webhook_outcome_v2');
+    const fn014 = extractFunctionBody(sql014, 'billing_apply_verified_webhook_outcome_v2');
+
+    assert.equal(
+      fn014.slice(0, fn014.indexOf('AS $$')).replace(/\s+/g, ' ').trim(),
+      fn012.slice(0, fn012.indexOf('AS $$')).replace(/\s+/g, ' ').trim(),
+      'Migration 014 must preserve billing_apply_verified_webhook_outcome_v2 header and RETURNS TABLE signature verbatim'
+    );
+
+    // Zero FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE on public.subscription_payments inside Migration 014
+    const spLockRegex = /FROM\s+public\.subscription_payments[\s\S]{0,240}?FOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b/gi;
+    assert.deepEqual(Array.from(fn014.matchAll(spLockRegex)), []);
+
+    // Still acquires transaction-scoped billing_tx advisory lock prior to org/sub/payment checks
+    assert.ok(fn014.includes("pg_advisory_xact_lock(hashtext('billing_tx:' || v_provider || ':' || v_provider_tx_id)::BIGINT)"));
+
+    // Never grants UPDATE or DELETE on subscription_payments
+    assert.equal(/GRANT[^;]*\b(?:UPDATE|DELETE|TRUNCATE)\b[^;]*ON[^;]*subscription_payments/i.test(sql014), false);
+    assert.ok(sql014.includes('GRANT EXECUTE ON FUNCTION public.billing_apply_verified_webhook_outcome_v2'));
+    assert.ok(sql014.includes('TO focus_webhook_runtime;'));
+    assert.ok(sql014.includes("VALUES (14, '014_stage2b3_subscription_payments_readonly_dedup')"));
+
+    const sql015 = fs.readFileSync(
+      path.join(MIGRATIONS_DIR, '015_stage2b4_runtime_app_state.sql'),
+      'utf8'
+    );
+    assert.ok(sql015.includes('CREATE TABLE IF NOT EXISTS public.focus_runtime_state'));
+    assert.ok(sql015.includes('ALTER TABLE public.focus_runtime_state ENABLE ROW LEVEL SECURITY;'));
+    assert.ok(sql015.includes('ALTER TABLE public.focus_runtime_state FORCE ROW LEVEL SECURITY;'));
+    assert.ok(sql015.includes('REVOKE ALL ON TABLE public.focus_runtime_state FROM PUBLIC, focus_app_runtime, focus_webhook_runtime;'));
+    assert.ok(sql015.includes('GRANT EXECUTE ON FUNCTION public.runtime_app_state_load(TEXT) TO focus_app_runtime;'));
+    assert.ok(sql015.includes('GRANT EXECUTE ON FUNCTION public.runtime_app_state_save(TEXT, BIGINT, JSONB) TO focus_app_runtime;'));
+    assert.ok(sql015.includes("VALUES (15, '015_stage2b4_runtime_app_state')"));
+  });
 });
+
 
 
